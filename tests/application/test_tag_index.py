@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
-from sourcefolio.application.item_note import ItemNote
+from sourcefolio.application.item_note import ItemNote, normalize_topic
 from sourcefolio.application.tag_index import TagIndexProjection
 
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
@@ -77,6 +77,33 @@ def test_tag_index_lists_topics_and_pages(tmp_path: Path) -> None:
     assert "cap_b" in agents
     mcp = (root / "mcp.md").read_text(encoding="utf-8")
     assert "1 item(s)." in mcp
+
+
+def test_tag_index_merges_aliases(tmp_path: Path) -> None:
+    index, root = projection(
+        tmp_path,
+        (
+            note("src_a", "cap_a", "first", ("ai-agents", "llm")),
+            note("src_b", "cap_b", "second", ("agent", "llms")),
+        ),
+    )
+
+    index.rebuild()
+
+    agents = (root / "agents.md").read_text(encoding="utf-8")
+    llm = (root / "llm.md").read_text(encoding="utf-8")
+    assert "2 item(s)." in agents
+    assert "2 item(s)." in llm
+    assert not (root / "ai-agents.md").exists()
+    assert not (root / "llms.md").exists()
+
+
+def test_normalize_topic_folds_separators_and_aliases() -> None:
+    assert normalize_topic("AI Agents") == "agents"
+    assert normalize_topic("#Model Context Protocol") == "mcp"
+    assert normalize_topic("text_to_speech") == "tts"
+    assert normalize_topic("  LLMs  ") == "llm"
+    assert normalize_topic("Custom Tag") == "custom-tag"
 
 
 def test_tag_index_without_notes_hint(tmp_path: Path) -> None:

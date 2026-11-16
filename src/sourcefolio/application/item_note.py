@@ -83,6 +83,38 @@ def _as_text(value: object, limit: int) -> str:
     return " ".join(value.split())[:limit] if isinstance(value, str) else ""
 
 
+_TOPIC_ALIASES: dict[str, str] = {
+    "artificial-intelligence": "ai",
+    "artificialintelligence": "ai",
+    "ai-tool": "ai-tools",
+    "aitools": "ai-tools",
+    "ai-tooling": "ai-tools",
+    "agent": "agents",
+    "ai-agent": "agents",
+    "ai-agents": "agents",
+    "llms": "llm",
+    "language-model": "llm",
+    "language-models": "llm",
+    "model-context-protocol": "mcp",
+    "chat-gpt": "chatgpt",
+    "chatgpt4": "chatgpt",
+    "gpt-4": "chatgpt",
+    "gpt4": "chatgpt",
+    "text-to-speech": "tts",
+    "text-to-voice": "tts",
+    "text-to-image": "image-generation",
+    "image-gen": "image-generation",
+    "text-to-video": "video-generation",
+    "ui-ux": "ux",
+    "ux-ui": "ux",
+}
+
+
+def normalize_topic(value: str) -> str:
+    candidate = re.sub("[^a-z0-9]+", "-", value.strip().lower().lstrip("#")).strip("-")
+    return _TOPIC_ALIASES.get(candidate, candidate)
+
+
 def _as_topics(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
@@ -90,7 +122,7 @@ def _as_topics(value: object) -> tuple[str, ...]:
     for item in value:
         if not isinstance(item, str):
             continue
-        candidate = item.strip().lower().lstrip("#")
+        candidate = normalize_topic(item)
         if not _TOPIC_PATTERN.fullmatch(candidate) or candidate in topics:
             continue
         topics.append(candidate)

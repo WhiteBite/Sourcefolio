@@ -35,7 +35,7 @@ NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
 GOOD = {
     "summary": "Видео про харнесс агентов на компьютере.",
     "value": "Показан MCP-сервер для оркестрации агентов.",
-    "topics": ["mcp", "agents", "#Agents", "mcp", "bad topic", "llm"],
+    "topics": ["mcp", "agents", "#Agents", "mcp", "@@@", "llm"],
     "kind": "tool",
     "confidence": "high",
     "evidence": "MCP-сервер",
