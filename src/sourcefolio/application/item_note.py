@@ -28,7 +28,10 @@ SYSTEM_PROMPT = (
     "summary is one or two sentences in the language of the item: what the item is about. "
     "value is what a developer could concretely take from it, or an empty string when "
     "the item carries no transferable content. "
-    "topics are 1 to 8 lowercase kebab-case tags (a-z, 0-9, dash), no spaces and no '#'. "
+    "topics are 1 to 6 broad reusable domains in lowercase kebab-case (a-z, 0-9, dash), "
+    "for example agents, orchestration, llm, image-generation, video, design, marketing, "
+    "finance, productivity, education, security, data. Never use product, company, person, "
+    "repository or hashtag names as topics; put those in value instead. "
     "kind is one of: tool, library, technique, design-pattern, model, dataset, idea, news, "
     "entertainment. "
     "confidence is high when the provided text states the subject explicitly, medium when it "
@@ -38,9 +41,9 @@ SYSTEM_PROMPT = (
     "Never invent tools, numbers or claims that are absent from the provided text."
 )
 
-GENERATOR_VERSION = "1"
+GENERATOR_VERSION = "2"
 _MAX_COMMENTS = 10
-_MAX_TOPICS = 8
+_MAX_TOPICS = 6
 _MAX_SUMMARY_CHARS = 500
 _MAX_VALUE_CHARS = 500
 _MAX_EVIDENCE_CHARS = 300
