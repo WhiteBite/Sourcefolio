@@ -44,7 +44,7 @@ _MAX_TOPICS = 8
 _MAX_SUMMARY_CHARS = 500
 _MAX_VALUE_CHARS = 500
 _MAX_EVIDENCE_CHARS = 300
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _TOPIC_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
@@ -269,6 +269,16 @@ class ItemNoteReport:
     results: tuple[ItemNoteItemResult, ...]
 
 
+def note_prompt_block(note: ItemNote) -> str:
+    parts = [f"Summary: {note.summary}"]
+    if note.value:
+        parts.append(f"Value: {note.value}")
+    if note.topics:
+        parts.append(f"Topics: {', '.join(note.topics)}")
+    parts.append(f"Kind: {note.kind} (confidence: {note.confidence})")
+    return "\n".join(parts)
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -454,7 +464,7 @@ class ItemNoteRunner:
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
                 if attempt + 1 < _MAX_ATTEMPTS:
-                    self._sleep(self._retry_backoff * (attempt + 1))
+                    self._sleep(self._retry_backoff * (2**attempt))
         return None, error
 
     def _select(self, query: ItemNoteQuery) -> list[SourcePacket]:

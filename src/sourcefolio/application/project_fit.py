@@ -46,7 +46,7 @@ SYSTEM_PROMPT = (
 _MAX_COMMENTS = 10
 _FITS = frozenset({"high", "medium", "low"})
 FIT_RANK = {"high": 3, "medium": 2, "low": 1}
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _MAX_IRRELEVANT = 20
 _INDEX_VERSION = 1
@@ -701,7 +701,7 @@ class ProjectFitRunner:
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
                 if attempt + 1 < _MAX_ATTEMPTS:
-                    self._sleep(self._retry_backoff * (attempt + 1))
+                    self._sleep(self._retry_backoff * (2**attempt))
         return None, error
 
     def _entry(

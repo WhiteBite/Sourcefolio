@@ -11,7 +11,7 @@ from pydantic import JsonValue
 
 from sourcefolio.application.entity_extraction import iter_repositories
 from sourcefolio.application.extraction_ports import ExtractionRepository
-from sourcefolio.application.item_note import ItemNoteStore
+from sourcefolio.application.item_note import ItemNoteStore, note_prompt_block
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
 from sourcefolio.application.llm_text import extract_json_object
@@ -56,7 +56,7 @@ SYSTEM_PROMPT = (
     "- Never invent facts that are absent from the item."
 )
 
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 5
 _MAX_MENTIONS = 3
 _MIN_QUOTE = 8
 _MAX_QUOTE = 500
@@ -668,7 +668,7 @@ class RegistryExtractor:
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
                 if attempt + 1 < _MAX_ATTEMPTS:
-                    time.sleep(self._retry_backoff * (attempt + 1))
+                    time.sleep(self._retry_backoff * (2**attempt))
         return None, error
 
     def _route(
@@ -722,13 +722,7 @@ class RegistryExtractor:
         note = self._notes.for_capture(capture_id)
         if note is None:
             return ""
-        parts = [f"Summary: {note.summary}"]
-        if note.value:
-            parts.append(f"Value: {note.value}")
-        if note.topics:
-            parts.append(f"Topics: {', '.join(note.topics)}")
-        parts.append(f"Kind: {note.kind} (confidence: {note.confidence})")
-        return "\n".join(parts)
+        return note_prompt_block(note)
 
     def _ocr(self, capture_id: CaptureId, max_ocr_kb: int) -> tuple[tuple[str, str], ...]:
         segments: list[tuple[str, str]] = []

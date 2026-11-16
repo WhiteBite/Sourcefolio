@@ -323,6 +323,42 @@ def test_item_note_runs_concurrently_and_keeps_order(tmp_path: Path) -> None:
     assert capture_ids == sorted(capture_ids, key=lambda value: capture_ids.index(value))
 
 
+class FlakyChatClient(FakeChatClient):
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        if self.failures > 0:
+            self.failures -= 1
+            self.calls.append((system_prompt, user_prompt))
+            raise RuntimeError("LLM request failed with status 429")
+        return super().complete(system_prompt, user_prompt)
+
+
+def test_item_note_retries_transient_failures(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    client = FlakyChatClient(failures=2)
+    cache = FakeCache()
+    notes = FakeNoteStore()
+    item_runner = ItemNoteRunner(
+        packets=FileSystemSourcePacketRepository(tmp_path),
+        client=client,
+        cache=cache,
+        notes=notes,
+        model="test-model",
+        clock=lambda: NOW,
+        sleep=lambda _: None,
+    )
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.processed == 1
+    assert report.failed == 0
+    assert len(client.calls) == 3
+    assert len(notes.saved) == 1
+
+
 def test_item_note_query_rejects_zero_concurrency() -> None:
     with pytest.raises(ValueError, match="concurrency"):
         ItemNoteQuery(concurrency=0)
