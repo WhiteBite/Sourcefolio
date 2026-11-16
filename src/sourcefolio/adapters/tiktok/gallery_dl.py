@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sourcefolio.adapters.executables import resolve_executable
 from sourcefolio.adapters.tiktok.urls import source_from_tiktok_url
 from sourcefolio.application.capture_types import AdapterCapture, CaptureError
 from sourcefolio.application.commands import ArtifactPayload
@@ -125,6 +126,7 @@ class GalleryDlTikTokSlidesAdapter:
         self._version: str | None = None
         self._version_checked = False
         self._executable_unavailable = False
+        self._executable = resolve_executable(self.config.executable)
         fingerprint = canonical_json(
             {
                 "adapter": "gallery-dl-tiktok-slides/v1",
@@ -157,7 +159,7 @@ class GalleryDlTikTokSlidesAdapter:
                 return
             try:
                 process = await asyncio.create_subprocess_exec(
-                    self.config.executable,
+                    self._executable,
                     "--version",
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
@@ -216,7 +218,7 @@ class GalleryDlTikTokSlidesAdapter:
 
         log_path = directory / "process.log"
         command = (
-            self.config.executable,
+            self._executable,
             "--config-ignore",
             "--no-input",
             "--no-mtime",

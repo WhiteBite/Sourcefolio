@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import IO
 from urllib.parse import urlsplit
 
+from sourcefolio.adapters.executables import resolve_executable
+
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -105,6 +107,7 @@ class GalleryDlImageResolver:
 
     def __init__(self, config: GalleryDlImageResolverConfig | None = None) -> None:
         self._config = config or GalleryDlImageResolverConfig()
+        self._executable = resolve_executable(self._config.executable)
 
     def resolve(self, url: str, limit: int) -> tuple[str, ...]:
         if limit < 1:
@@ -112,7 +115,7 @@ class GalleryDlImageResolver:
         with tempfile.TemporaryDirectory(prefix="slides-resolve-") as temporary_directory:
             stdout_path = Path(temporary_directory) / "stdout.log"
             command = (
-                self._config.executable,
+                self._executable,
                 "--config-ignore",
                 "--no-input",
                 "--no-colors",

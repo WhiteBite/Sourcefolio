@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sourcefolio.adapters.executables import resolve_executable
 from sourcefolio.adapters.tiktok.urls import source_from_tiktok_url
 from sourcefolio.application.capture_types import AdapterCapture, CaptureError
 from sourcefolio.application.commands import ArtifactPayload
@@ -139,6 +140,7 @@ class YtDlpTikTokAdapter:
         self._version: str | None = None
         self._version_checked = False
         self._executable_unavailable = False
+        self._executable = resolve_executable(self.config.executable)
         operation_fingerprint = canonical_json(
             {
                 "adapter": "yt-dlp-tiktok/v1",
@@ -174,7 +176,7 @@ class YtDlpTikTokAdapter:
                 return
             try:
                 process = await asyncio.create_subprocess_exec(
-                    self.config.executable,
+                    self._executable,
                     "--version",
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
@@ -231,7 +233,7 @@ class YtDlpTikTokAdapter:
 
         log_path = directory / "process.log"
         command_parts = [
-            self.config.executable,
+            self._executable,
             "--no-playlist",
             "--no-progress",
             "--retries",

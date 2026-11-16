@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from sourcefolio.adapters.executables import resolve_executable
 from sourcefolio.application.extraction_types import ExtractedText, ExtractionError
 from sourcefolio.domain.common import ActorKind, Provenance, canonical_json
 from sourcefolio.domain.extraction import EvidenceLocator, ExtractionKind, LocatorKind
@@ -20,6 +21,7 @@ from sourcefolio.domain.source import ArtifactRef, ArtifactRole
 
 _CHUNK_SIZE = 1024 * 1024
 _LANGUAGE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_FAILED_LANGUAGE = re.compile(r"Failed loading language '([A-Za-z0-9_.-]+)'")
 _MEDIA_SUFFIXES = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -63,6 +65,13 @@ class TesseractOcrAdapter:
         self._prepared = False
         self._version: str | None = None
         self._language_data_fingerprint: str | None = None
+        self._resolved_executable: str | None = None
+
+    @property
+    def _executable(self) -> str:
+        if self._resolved_executable is None:
+            self._resolved_executable = resolve_executable(self._config.executable)
+        return self._resolved_executable
 
     @property
     def kind(self) -> ExtractionKind:
@@ -93,7 +102,7 @@ class TesseractOcrAdapter:
                 return
             try:
                 result = subprocess.run(
-                    [self._config.executable, "--version"],
+                    [self._executable, "--version"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=10,
@@ -135,7 +144,7 @@ class TesseractOcrAdapter:
             self._write_bounded(content, input_path)
             output_path = directory / "output.txt"
             log_path = directory / "process.log"
-            command = [self._config.executable]
+            command = [self._executable]
             if self._config.tessdata_dir is not None:
                 command.extend(("--tessdata-dir", str(self._config.tessdata_dir)))
             command.extend(
@@ -165,8 +174,26 @@ class TesseractOcrAdapter:
             except OSError as exc:
                 raise ExtractionError("unable to start Tesseract executable") from exc
             if process.returncode != 0:
+                tail = self._read_tail(log_path)
+                if "Failed loading language" in tail:
+                    raise ExtractionError(self._missing_language_message())
                 raise ExtractionError(f"Tesseract exited with status {process.returncode}")
-            return self._read_output(output_path)
+            return self._read_output(
+                output_path, self._missing_languages(self._read_tail(log_path))
+            )
+
+    def _missing_language_message(self) -> str:
+        return (
+            "Tesseract cannot load language data for "
+            f"{self._config.language}; pass --tessdata-dir or install "
+            "the matching .traineddata"
+        )
+
+    @staticmethod
+    def _missing_languages(log_tail: str) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(_FAILED_LANGUAGE.findall(log_tail)),
+        )
 
     def _fingerprint_language_data(self) -> str:
         if self._config.tessdata_dir is None:
@@ -198,18 +225,35 @@ class TesseractOcrAdapter:
         if total == 0:
             raise ExtractionError("OCR input is empty")
 
-    def _read_output(self, path: Path) -> ExtractedText:
+    def _read_output(self, path: Path, missing_languages: tuple[str, ...]) -> ExtractedText:
         with path.open("rb") as stream:
             data = stream.read(self._config.max_output_bytes + 1)
         if len(data) > self._config.max_output_bytes:
             raise ExtractionError("OCR output exceeds the configured byte limit")
         text = data.decode("utf-8", errors="replace").strip()
         limitations: list[str] = []
+        if missing_languages:
+            limitations.append(
+                "Tesseract could not load language data for "
+                f"{', '.join(missing_languages)}; pass --tessdata-dir or install "
+                "the matching .traineddata"
+            )
         if not text:
             limitations.append("OCR returned no text")
         if self._language_data_fingerprint is None:
             limitations.append("language data fingerprint unavailable")
         return ExtractedText(text=text, limitations=tuple(limitations))
+
+    @staticmethod
+    def _read_tail(path: Path, limit: int = 64 * 1024) -> str:
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                size = stream.tell()
+                stream.seek(max(0, size - limit))
+                return stream.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
 
     @staticmethod
     def _kill_process(process: subprocess.Popen[bytes]) -> None:

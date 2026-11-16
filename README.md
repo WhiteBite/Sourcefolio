@@ -66,6 +66,8 @@ ruff format --check .
 mypy src
 ```
 
+Внешние инструменты находятся автоматически, без `--executable` и без активации venv: `gallery-dl` и `yt-dlp` (extras `media` и `slides`) ищутся в `PATH`, затем рядом с текущим интерпретатором — extras ставят консольные скрипты именно туда. Tesseract — отдельная нативная установка; на Windows он ищется в `%ProgramFiles%\Tesseract-OCR`, `%ProgramFiles(x86)%\Tesseract-OCR` и `%LOCALAPPDATA%\Programs\Tesseract-OCR`. Языковые данные в комплект не входят: для дефолтного `eng+rus` нужен `rus.traineddata` в tessdata Tesseract, иначе OCR-запись помечается limitation'ом о недостающих языках с подсказкой про `--tessdata-dir`. Флаги `--executable` и `--tessdata-dir` нужны только для нестандартной раскладки.
+
 Импортировать synthetic-пример:
 
 ```bash

@@ -62,6 +62,12 @@ def fake_tesseract(path: Path, counter: Path, behavior: str = "success") -> Path
         "success": 'print("Распознанный текст")',
         "large": 'print("x" * 100)',
         "timeout": "import time; time.sleep(30)",
+        "language": """sys.stderr.write("Failed loading language 'rus'\\n")
+raise SystemExit(1)""",
+        "failure": """sys.stderr.write("unrelated failure\\n")
+raise SystemExit(1)""",
+        "degraded": """sys.stderr.write("Failed loading language 'rus'\\n")
+print("degraded text")""",
     }[behavior]
     return write_fake_executable(
         path,
@@ -200,6 +206,70 @@ def test_language_data_fingerprint_changes_the_request_config(tmp_path: Path) ->
     )
     with pytest.raises(ExtractionError, match="language data not found"):
         missing_model.prepare()
+
+
+def test_missing_language_data_points_at_tessdata_dir(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_packet = packet(archive)
+    adapter = TesseractOcrAdapter(
+        config(
+            tmp_path,
+            fake_tesseract(tmp_path / "language", tmp_path / "counter", "language"),
+        )
+    )
+
+    with pytest.raises(ExtractionError) as caught:
+        adapter.extract(
+            artifact=source_packet.artifacts[0],
+            content=BytesIO(b"image"),
+            locator=EvidenceLocator(kind=LocatorKind.SLIDE, slide=1),
+        )
+
+    message = str(caught.value)
+    assert "Tesseract cannot load language data for eng+rus" in message
+    assert "--tessdata-dir" in message
+
+
+def test_silent_language_degradation_is_recorded_as_limitation(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_packet = packet(archive)
+    adapter = TesseractOcrAdapter(
+        config(
+            tmp_path,
+            fake_tesseract(tmp_path / "degraded", tmp_path / "counter", "degraded"),
+        )
+    )
+
+    extracted = adapter.extract(
+        artifact=source_packet.artifacts[0],
+        content=BytesIO(b"image"),
+        locator=EvidenceLocator(kind=LocatorKind.SLIDE, slide=1),
+    )
+
+    assert extracted.text == "degraded text"
+    assert any(
+        "could not load language data for rus" in limitation for limitation in extracted.limitations
+    )
+
+
+def test_unrelated_tesseract_failure_keeps_status_message(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_packet = packet(archive)
+    adapter = TesseractOcrAdapter(
+        config(
+            tmp_path,
+            fake_tesseract(tmp_path / "failure", tmp_path / "counter", "failure"),
+        )
+    )
+
+    with pytest.raises(ExtractionError) as caught:
+        adapter.extract(
+            artifact=source_packet.artifacts[0],
+            content=BytesIO(b"image"),
+            locator=EvidenceLocator(kind=LocatorKind.SLIDE, slide=1),
+        )
+
+    assert str(caught.value) == "Tesseract exited with status 1"
 
 
 def test_missing_ocr_executable_fails_safely(tmp_path: Path) -> None:
