@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from typing import IO, Literal, Protocol
 from urllib.parse import urlsplit
 
+from pydantic import JsonValue
+
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
 from sourcefolio.application.latest_captures import latest_capture_per_source
@@ -38,6 +40,12 @@ _IMAGE_MEDIA_TYPES = {
 class ImageFetcher(Protocol):
     def fetch(self, url: str) -> IO[bytes]:
         """Open a bounded byte stream for one image URL; the caller closes it."""
+        ...
+
+
+class ImageUrlResolver(Protocol):
+    def resolve(self, url: str, limit: int) -> tuple[str, ...]:
+        """Return fresh direct image URLs for one source page."""
         ...
 
 
@@ -111,11 +119,13 @@ class FetchSlidesRunner:
         packets: SourcePacketRepository,
         archive: ArchiveCapture,
         fetcher: ImageFetcher,
+        resolver: ImageUrlResolver | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._packets = packets
         self._archive = archive
         self._fetcher = fetcher
+        self._resolver = resolver
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def run(self, query: FetchSlidesQuery) -> FetchSlidesReport:
@@ -150,34 +160,100 @@ class FetchSlidesRunner:
             for packet in latest.values()
             if collection in {item.name.casefold() for item in packet.collections}
             and saved_str(saved_index(packet), "type") == "slideshow"
-            and _image_entries(packet)
+            and (_image_entries(packet) or self._resolvable(packet))
         ]
         selected.sort(key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id))
         if query.limit is not None:
             selected = selected[: query.limit]
         return selected
 
-    def _process(self, packet: SourcePacket, remaining: int) -> FetchSlidesItemResult:
-        saved = saved_index(packet)
-        entries = _image_entries(packet)
-        allowed = entries[:remaining]
-        budget_skipped = tuple(index for index, _ in entries[remaining:])
+    def _resolvable(self, packet: SourcePacket) -> bool:
+        return self._resolver is not None and packet.source.canonical_url is not None
+
+    def _resolve(self, packet: SourcePacket, limit: int) -> tuple[str, ...] | None:
+        resolver = self._resolver
+        canonical_url = packet.source.canonical_url
+        if resolver is None or canonical_url is None:
+            return None
+        try:
+            return resolver.resolve(canonical_url, limit)
+        except Exception:
+            return None
+
+    def _download(
+        self,
+        entries: tuple[tuple[int, str], ...],
+    ) -> tuple[list[tuple[int, str, IO[bytes]]], list[int]]:
         streams: list[tuple[int, str, IO[bytes]]] = []
         failed: list[int] = []
-        for index, url in allowed:
+        for index, url in entries:
             try:
                 streams.append((index, url, self._fetcher.fetch(url)))
             except Exception:
                 failed.append(index)
-        if not streams:
-            return FetchSlidesItemResult(
-                source_id=packet.source_id,
-                capture_id=None,
-                status="failed",
-                images_downloaded=0,
-                failed_indexes=tuple(failed),
-            )
+        return streams, failed
+
+    def _download_resolved(
+        self,
+        resolved: tuple[str, ...],
+        remaining: int,
+    ) -> tuple[list[tuple[int, str, IO[bytes]]], list[int], tuple[int, ...]]:
+        entries = tuple(enumerate(resolved, start=1))
+        allowed = entries[:remaining]
+        budget_skipped = tuple(index for index, _ in entries[remaining:])
+        streams, failed = self._download(allowed)
+        return streams, failed, budget_skipped
+
+    @staticmethod
+    def _failed(packet: SourcePacket, failed: list[int]) -> FetchSlidesItemResult:
+        return FetchSlidesItemResult(
+            source_id=packet.source_id,
+            capture_id=None,
+            status="failed",
+            images_downloaded=0,
+            failed_indexes=tuple(failed),
+        )
+
+    def _process(self, packet: SourcePacket, remaining: int) -> FetchSlidesItemResult:
+        saved = saved_index(packet)
+        entries = _image_entries(packet)
+        stored_count = len(entries)
         limitations: list[str] = []
+        budget_skipped: tuple[int, ...] = ()
+        failure_indexes: list[int] = []
+        streams: list[tuple[int, str, IO[bytes]]] = []
+        failed: list[int] = []
+        resolved_used = False
+
+        if entries:
+            allowed = entries[:remaining]
+            budget_skipped = tuple(index for index, _ in entries[remaining:])
+            streams, failed = self._download(allowed)
+            if not streams:
+                failure_indexes = list(failed)
+                resolved = self._resolve(packet, remaining)
+                if resolved is None:
+                    return self._failed(packet, failure_indexes)
+                resolved_used = True
+                if len(resolved) != stored_count:
+                    limitations.append(f"resolved {len(resolved)} of {stored_count} stored images")
+                streams, failed, budget_skipped = self._download_resolved(
+                    resolved,
+                    remaining,
+                )
+                failure_indexes = list(failed) or failure_indexes
+        else:
+            resolved = self._resolve(packet, remaining)
+            if resolved is None:
+                return self._failed(packet, [])
+            resolved_used = True
+            limitations.append("stored image metadata had no image URLs")
+            streams, failed, budget_skipped = self._download_resolved(resolved, remaining)
+            failure_indexes = list(failed)
+
+        if not streams:
+            return self._failed(packet, failure_indexes)
+
         if failed:
             limitations.append(f"failed to download image indexes: {', '.join(map(str, failed))}")
         if budget_skipped:
@@ -194,6 +270,9 @@ class FetchSlidesRunner:
             )
             for index, url, stream in streams
         )
+        metadata: dict[str, JsonValue] = {"saved_index": dict(saved)}
+        if resolved_used:
+            metadata["image_urls_source"] = "re-resolved"
         try:
             result = self._archive.handle(
                 ArchiveCaptureCommand(
@@ -205,7 +284,7 @@ class FetchSlidesRunner:
                     title=saved_str(saved, "desc"),
                     collections=packet.collections,
                     limitations=tuple(limitations),
-                    metadata={"saved_index": dict(saved)},
+                    metadata=metadata,
                 )
             )
         finally:

@@ -42,6 +42,8 @@ from sourcefolio.adapters.tiktok.gallery_dl import (
     GalleryDlTikTokSlidesAdapter,
 )
 from sourcefolio.adapters.tiktok.slides_images import (
+    GalleryDlImageResolver,
+    GalleryDlImageResolverConfig,
     SlidesImageConfig,
     SlidesImageFetcher,
 )
@@ -617,6 +619,12 @@ def _fetch_slides(args: argparse.Namespace) -> int:
         ),
         fetcher=SlidesImageFetcher(
             SlidesImageConfig(max_bytes=args.max_mb * 1024**2),
+        ),
+        resolver=GalleryDlImageResolver(
+            GalleryDlImageResolverConfig(
+                executable=args.executable,
+                total_timeout_seconds=args.timeout,
+            ),
         ),
     ).run(
         FetchSlidesQuery(
@@ -2207,6 +2215,17 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=20,
         help="per-image byte limit in MiB",
+    )
+    fetch_slides.add_argument(
+        "--executable",
+        default="gallery-dl",
+        help="gallery-dl executable used to resolve fresh image URLs",
+    )
+    fetch_slides.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="gallery-dl URL resolution timeout in seconds",
     )
     fetch_slides.set_defaults(handler=_fetch_slides)
 

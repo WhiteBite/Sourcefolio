@@ -88,7 +88,24 @@ def add_packet(
     )
 
 
-def runner(root: Path, fetcher: FakeImageFetcher) -> FetchSlidesRunner:
+class FakeImageUrlResolver:
+    def __init__(self, urls: tuple[str, ...] = (), error: bool = False) -> None:
+        self._urls = urls
+        self._error = error
+        self.calls: list[tuple[str, int]] = []
+
+    def resolve(self, url: str, limit: int) -> tuple[str, ...]:
+        self.calls.append((url, limit))
+        if self._error:
+            raise RuntimeError("resolver failed")
+        return self._urls[:limit]
+
+
+def runner(
+    root: Path,
+    fetcher: FakeImageFetcher,
+    resolver: FakeImageUrlResolver | None = None,
+) -> FetchSlidesRunner:
     packets = FileSystemSourcePacketRepository(root)
     return FetchSlidesRunner(
         packets=packets,
@@ -97,6 +114,7 @@ def runner(root: Path, fetcher: FakeImageFetcher) -> FetchSlidesRunner:
             packets=packets,
         ),
         fetcher=fetcher,
+        resolver=resolver,
     )
 
 
@@ -225,3 +243,91 @@ def test_fetch_slides_respects_max_slides_budget(tmp_path: Path) -> None:
     packet = fetched_packets(tmp_path)[0]
     assert packet.status == CaptureStatus.PARTIAL
     assert any("3" in limitation for limitation in packet.limitations)
+
+
+def test_fetch_slides_resolves_fresh_urls_when_stored_expire(tmp_path: Path) -> None:
+    stored = ["https://cdn.example/signed-1.jpeg", "https://cdn.example/signed-2.jpeg"]
+    fresh = ("https://cdn.example/fresh-1.jpeg", "https://cdn.example/fresh-2.jpeg")
+    add_packet(tmp_path, "one", images=stored)
+    fetcher = FakeImageFetcher(
+        {url: f"fresh-{index}".encode() for index, url in enumerate(fresh, start=1)},
+        fail=set(stored),
+    )
+    resolver = FakeImageUrlResolver(fresh)
+
+    report = runner(tmp_path, fetcher, resolver).run(FetchSlidesQuery(collection="Нейронки"))
+
+    assert report.failed == 0
+    assert report.images_downloaded == 2
+    assert (report.created, report.skipped) == (1, 0)
+    assert resolver.calls == [("https://www.tiktok.com/@x/photo/one", 50)]
+    packet = fetched_packets(tmp_path)[0]
+    assert packet.status == CaptureStatus.COMPLETE
+    assert packet.limitations == ()
+    assert packet.metadata["image_urls_source"] == "re-resolved"
+    assert image_artifacts(packet) == [
+        hashlib.sha256(f"fresh-{index}".encode()).hexdigest() for index in (1, 2)
+    ]
+
+
+def test_fetch_slides_resolves_when_images_metadata_missing(tmp_path: Path) -> None:
+    fresh = ("https://cdn.example/fresh-1.jpeg", "https://cdn.example/fresh-2.jpeg")
+    add_packet(tmp_path, "one", images=[])
+    fetcher = FakeImageFetcher(
+        {url: f"fresh-{index}".encode() for index, url in enumerate(fresh, start=1)}
+    )
+    resolver = FakeImageUrlResolver(fresh)
+
+    report = runner(tmp_path, fetcher, resolver).run(FetchSlidesQuery(collection="Нейронки"))
+
+    assert report.sources == 1
+    assert report.failed == 0
+    assert report.created == 1
+    assert report.images_downloaded == 2
+    packet = fetched_packets(tmp_path)[0]
+    assert any("had no image URLs" in item for item in packet.limitations)
+
+
+def test_fetch_slides_fails_when_resolver_raises_and_stored_fail(tmp_path: Path) -> None:
+    stored = ["https://cdn.example/signed-1.jpeg", "https://cdn.example/signed-2.jpeg"]
+    add_packet(tmp_path, "one", images=stored)
+    fetcher = FakeImageFetcher({}, fail=set(stored))
+    resolver = FakeImageUrlResolver(error=True)
+
+    report = runner(tmp_path, fetcher, resolver).run(FetchSlidesQuery(collection="Нейронки"))
+
+    assert report.failed > 0
+    assert report.created == 0
+    assert fetched_packets(tmp_path) == []
+    assert report.results[0].status == "failed"
+    assert report.results[0].failed_indexes == (1, 2)
+
+
+def test_fetch_slides_without_resolver_keeps_stale_failure(tmp_path: Path) -> None:
+    stored = ["https://cdn.example/signed-1.jpeg", "https://cdn.example/signed-2.jpeg"]
+    add_packet(tmp_path, "one", images=stored)
+    fetcher = FakeImageFetcher({}, fail=set(stored))
+
+    report = runner(tmp_path, fetcher).run(FetchSlidesQuery(collection="Нейронки"))
+
+    assert report.sources == 1
+    assert report.failed == 2
+    assert report.created == 0
+    assert fetched_packets(tmp_path) == []
+
+
+def test_fetch_slides_records_resolved_count_mismatch(tmp_path: Path) -> None:
+    stored = [
+        "https://cdn.example/signed-1.jpeg",
+        "https://cdn.example/signed-2.jpeg",
+        "https://cdn.example/signed-3.jpeg",
+    ]
+    fresh = ("https://cdn.example/fresh-1.jpeg", "https://cdn.example/fresh-2.jpeg")
+    add_packet(tmp_path, "one", images=stored)
+    fetcher = FakeImageFetcher({url: b"data" for url in fresh}, fail=set(stored))
+    resolver = FakeImageUrlResolver(fresh)
+
+    runner(tmp_path, fetcher, resolver).run(FetchSlidesQuery(collection="Нейронки"))
+
+    packet = fetched_packets(tmp_path)[0]
+    assert any("resolved 2 of 3 stored images" in item for item in packet.limitations)

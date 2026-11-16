@@ -36,6 +36,20 @@ class FakeSlidesImageFetcher:
         return BytesIO(FakeSlidesImageFetcher.payloads[url])
 
 
+class FakeGalleryDlImageResolver:
+    calls: list[tuple[str, int]] = []
+
+    def __init__(self, config: object = None) -> None:
+        self.config = config
+
+    def resolve(self, url: str, limit: int) -> tuple[str, ...]:
+        FakeGalleryDlImageResolver.calls.append((url, limit))
+        return (
+            "https://cdn.example/fresh-1.jpeg",
+            "https://cdn.example/fresh-2.jpeg",
+        )
+
+
 def add_slideshow(root: Path, external_id: str, images: list[str]) -> None:
     ArchiveCapture(
         artifacts=FileSystemArtifactStore(root),
@@ -118,3 +132,32 @@ def test_fetch_slides_cli_rerun_skips(tmp_path: Path, capsys, monkeypatch) -> No
     assert main(arguments(tmp_path)) == 0
     output = json.loads(capsys.readouterr().out)
     assert (output["created"], output["skipped"]) == (0, 1)
+
+
+def test_fetch_slides_cli_uses_resolver_for_missing_images(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    add_slideshow(tmp_path / "archive", "one", [])
+    fresh = ["https://cdn.example/fresh-1.jpeg", "https://cdn.example/fresh-2.jpeg"]
+    FakeSlidesImageFetcher.payloads = {url: b"data" for url in fresh}
+    FakeSlidesImageFetcher.calls = []
+    FakeGalleryDlImageResolver.calls = []
+    monkeypatch.setattr(cli, "SlidesImageFetcher", FakeSlidesImageFetcher)
+    monkeypatch.setattr(cli, "GalleryDlImageResolver", FakeGalleryDlImageResolver)
+
+    assert main(arguments(tmp_path)) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert FakeGalleryDlImageResolver.calls == [("https://www.tiktok.com/@x/photo/one", 50)]
+    assert output["images_downloaded"] == 2
+    assert output["created"] == 1
+    assert set(output) == {
+        "collection",
+        "sources",
+        "images_downloaded",
+        "failed",
+        "created",
+        "skipped",
+        "results",
+    }

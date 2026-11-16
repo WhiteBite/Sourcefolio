@@ -126,6 +126,18 @@ sourcefolio fetch-covers \
 
 `fetch-covers` берёт latest capture каждого источника, скачивает только обложку (`yt-dlp --skip-download --write-thumbnail`, для slideshow — `gallery-dl`) и сохраняет новый capture, который содержит прежние артефакты плюс `original_image`. Исходные captures не меняются. `--collection` повторяется для нескольких коллекций, `--kind` ограничивает типы источников, `--include-existing` перезапускает обработку источников, у которых обложка уже есть. Повторный прогон идемпотентен: источники с обложкой пропускаются. Для `yt-dlp` нужен `curl-cffi` (extra `media`) — без него `--impersonate chrome` не работает.
 
+Добрать слайды к уже архивированным слайдшоу:
+
+```bash
+sourcefolio fetch-slides \
+  --archive-dir data/archive \
+  --collection нейронки \
+  --limit 50 \
+  --max-slides 50
+```
+
+`fetch-slides` скачивает изображения latest capture каждого слайдшоу коллекции в новый capture и не меняет исходные. Подписанные CDN-URL в сохранённых метаданных истекают через несколько дней, поэтому при недоступных URL или пустом `images` свежие прямые ссылки резолвятся через `gallery-dl` (`--executable`, `--timeout`); факт резолва фиксируется в metadata (`image_urls_source: re-resolved`), а расхождение числа картинок с сохранённым списком — в limitations со статусом partial. `--max-slides` ограничивает общее число скачанных изображений за прогон, `--max-mb` — размер одного файла. Повторный прогон идемпотентен.
+
 Пересобрать generated source cards и выполнить baseline search:
 
 ```bash
