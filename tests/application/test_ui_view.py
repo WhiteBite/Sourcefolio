@@ -15,6 +15,7 @@ from sourcefolio.adapters.filesystem import (
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore
 from sourcefolio.application.registry_build import RegistryBuilder, RegistryBuildQuery
 from sourcefolio.application.registry_queue import RegistryQueueBuilder
 from sourcefolio.application.ui_view import UiViewProjection
@@ -100,14 +101,48 @@ def build_projection(
     limit: int | None = None,
     notes: FileSystemHumanNoteStore | None = None,
     registry: RegistryQueueBuilder | None = None,
+    item_notes: ItemNoteStore | None = None,
 ) -> UiViewProjection:
     return UiViewProjection(
         packets=FileSystemSourcePacketRepository(archive),
         artifacts=FileSystemArtifactStore(archive),
         store=FileSystemProjectionStore(tmp_path / "vault" / "_generated" / "sourcefolio"),
         notes=notes,
+        item_notes=item_notes,
         limit=limit,
         registry=registry,
+    )
+
+
+class FakeNoteStore:
+    def __init__(self, note: ItemNote | None) -> None:
+        self._note = note
+
+    def save(self, note: ItemNote) -> None:
+        raise AssertionError("ui must not write notes")
+
+    def for_capture(self, capture_id: str) -> ItemNote | None:
+        if self._note is not None and self._note.capture_id == capture_id:
+            return self._note
+        return None
+
+    def iter_all(self) -> tuple[ItemNote, ...]:
+        return () if self._note is None else (self._note,)
+
+
+def _note_for(packet: object) -> ItemNote:
+    return ItemNote(
+        source_id=packet.source_id,
+        capture_id=packet.capture_id,
+        model="test-model",
+        prompt_fingerprint="fp",
+        created_at=NOW,
+        summary="Разбор ролика про агентов",
+        value="Берём идею оркестрации",
+        topics=("agents", "llm"),
+        kind="tool",
+        confidence="high",
+        evidence="агентов",
     )
 
 
@@ -214,7 +249,7 @@ def test_ui_view_writes_single_self_contained_page(tmp_path: Path) -> None:
     payload = extract_payload(html)
     assert payload["schema_version"] == "sourcefolio-ui/v1"
     assert payload["generator"] == "sourcefolio"
-    assert payload["generator_version"] == "4"
+    assert payload["generator_version"] == "5"
     assert payload["counts"] == {"sources": 2, "complete": 1, "partial": 1}
     assert payload["collections"] == [{"name": "Нейронки", "count": 2}]
 
@@ -246,6 +281,13 @@ def test_ui_view_writes_single_self_contained_page(tmp_path: Path) -> None:
         "artifacts",
         "derived",
         "annotation",
+        "summary",
+        "value",
+        "topics",
+        "item_kind",
+        "item_confidence",
+        "note_evidence",
+        "described",
     }
     assert item["platform"] == "tiktok"
     assert item["kind"] == "video"
@@ -464,6 +506,7 @@ def test_ui_view_embeds_registry_queue(tmp_path: Path) -> None:
         "outcome_at",
         "stale",
         "mentions",
+        "reason",
     }
     assert candidate["title"] == "Alpha Tool"
     assert candidate["kind"] == "tool"
@@ -563,4 +606,37 @@ def test_ui_view_projects_view_keeps_archive_and_registry_payload(tmp_path: Path
         "outcome_at",
         "stale",
         "mentions",
+        "reason",
     }
+
+
+def test_ui_view_surfaces_item_note(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик про агентов")
+    packet = next(FileSystemSourcePacketRepository(archive).iter_packets())
+    projection = build_projection(archive, tmp_path, item_notes=FakeNoteStore(_note_for(packet)))
+
+    projection.rebuild()
+    html = read_page(tmp_path)
+    item = extract_payload(html)["items"][0]
+
+    assert item["described"] is True
+    assert item["summary"] == "Разбор ролика про агентов"
+    assert item["topics"] == ["agents", "llm"]
+    assert item["item_kind"] == "tool"
+    assert item["item_confidence"] == "high"
+    assert "Суть" in html
+    assert "Что взять" in html
+
+
+def test_ui_view_marks_undescribed_items(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик без описания")
+    projection = build_projection(archive, tmp_path, item_notes=FakeNoteStore(None))
+
+    projection.rebuild()
+    item = extract_payload(read_page(tmp_path))["items"][0]
+
+    assert item["described"] is False
+    assert item["summary"] is None
+    assert item["topics"] == []

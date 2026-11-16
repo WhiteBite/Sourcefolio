@@ -52,6 +52,7 @@ class QueueCandidate:
     outcome_at: str | None = None
     stale: bool = False
     mentions: tuple[QueueMention, ...] = ()
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,7 @@ class RegistryQueueBuilder:
             candidate_status = decision.status if decision is not None else DecisionStatus.INBOX
             if status is not None and candidate_status != status:
                 continue
-            mentions, score = self._mentions(candidate, mention_index, latest_captures)
+            mentions, score, reason = self._mentions(candidate, mention_index, latest_captures)
             queued = QueueCandidate(
                 candidate_id=candidate.candidate_id,
                 title=candidate.title,
@@ -167,6 +168,7 @@ class RegistryQueueBuilder:
                 ),
                 stale=candidate.stale,
                 mentions=mentions,
+                reason=reason,
             )
             grouped.setdefault(candidate.project_id, []).append(
                 (candidate, queued, candidate_status)
@@ -212,7 +214,7 @@ class RegistryQueueBuilder:
         candidate: Candidate,
         index: Mapping[str, tuple[RegistryRoute, CandidateMention]],
         latest_captures: Mapping[str, str],
-    ) -> tuple[tuple[QueueMention, ...], int]:
+    ) -> tuple[tuple[QueueMention, ...], int, str]:
         resolved = [
             index[mention_id] for mention_id in candidate.mention_ids if mention_id in index
         ]
@@ -235,4 +237,5 @@ class RegistryQueueBuilder:
             )
         )
         score = max((route.pre_rank for route, _mention in resolved), default=0)
-        return mentions, score
+        reason = resolved[0][0].reason if resolved else ""
+        return mentions, score, reason

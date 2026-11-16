@@ -187,7 +187,9 @@ def test_obsidian_projection_is_rebuildable_and_has_yaml_properties(
     manual_note.write_text("do not touch", encoding="utf-8")
 
     assert projection.rebuild() == 2
-    cards = sorted((generated_root / "source-cards").rglob("*.md"))
+    cards = sorted(
+        path for path in (generated_root / "source-cards").rglob("*.md") if path.name != "index.md"
+    )
     assert len(cards) == 2
     content = cards[0].read_text(encoding="utf-8")
     properties = yaml.safe_load(content.split("---", 2)[1])
@@ -199,7 +201,7 @@ def test_obsidian_projection_is_rebuildable_and_has_yaml_properties(
     assert "Generated view" in content
 
     assert projection.rebuild() == 2
-    assert len(list((generated_root / "source-cards").rglob("*.md"))) == 2
+    assert len(list((generated_root / "source-cards").rglob("*.md"))) == 3
     assert manual_note.read_text(encoding="utf-8") == "do not touch"
 
 

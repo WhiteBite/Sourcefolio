@@ -109,7 +109,7 @@ def test_projections_render_only_latest_capture_per_source(tmp_path: Path) -> No
         ).rebuild()
         == 1
     )
-    cards = list((generated / "source-cards").rglob("*.md"))
+    cards = [path for path in (generated / "source-cards").rglob("*.md") if path.name != "index.md"]
     assert len(cards) == 1
     assert cards[0].name == f"{newer.capture_id}.md"
     assert "Новый" in cards[0].read_text(encoding="utf-8")

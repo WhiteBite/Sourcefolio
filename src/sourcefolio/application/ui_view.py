@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from sourcefolio.application.entity_extraction import find_hashtags
 from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.frontmatter import note_body, parse_frontmatter
+from sourcefolio.application.item_note import ItemNoteStore
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.ports import ArtifactLocator, SourcePacketRepository
 from sourcefolio.application.projection_ports import HumanNoteReader, ProjectionStore
@@ -21,7 +22,7 @@ from sourcefolio.domain.extraction import ExtractionRecord
 from sourcefolio.domain.source import ArtifactRef, CaptureStatus, SourcePacket
 
 _SCHEMA_VERSION = "sourcefolio-ui/v1"
-_GENERATOR_VERSION = "4"
+_GENERATOR_VERSION = "5"
 _MAX_TITLE_CHARS = 80
 _NOTE_PREVIEW_CHARS = 120
 _MEDIA_NOT_REQUESTED = "media capture was not requested"
@@ -220,6 +221,7 @@ def registry_view(queue: RegistryQueue) -> dict[str, object]:
                         "outcome": candidate.outcome,
                         "outcome_at": candidate.outcome_at,
                         "stale": candidate.stale,
+                        "reason": candidate.reason,
                         "mentions": [
                             {
                                 "source_id": mention.source_id,
@@ -252,6 +254,7 @@ class UiViewProjection:
         store: ProjectionStore,
         extractions: ExtractionRepository | None = None,
         notes: HumanNoteReader | None = None,
+        item_notes: ItemNoteStore | None = None,
         limit: int | None = None,
         clock: Callable[[], datetime] | None = None,
         uri_prefix: str = "",
@@ -264,6 +267,7 @@ class UiViewProjection:
         self._store = store
         self._extractions = extractions
         self._notes = notes
+        self._item_notes = item_notes
         self._limit = limit
         self._clock = clock or (lambda: datetime.now(UTC))
         self._uri_prefix = uri_prefix
@@ -309,6 +313,11 @@ class UiViewProjection:
         snippet = _snippet_for(display_title, description)
         if snippet is not None and _is_hashtag_only(snippet):
             snippet = None
+        note = (
+            self._item_notes.for_capture(packet.capture_id)
+            if self._item_notes is not None
+            else None
+        )
         artifacts = [
             _artifact_view(artifact, self._artifacts, self._uri_prefix)
             for artifact in packet.artifacts
@@ -346,6 +355,13 @@ class UiViewProjection:
             "artifacts": artifacts,
             "derived": _derived_view(records),
             "annotation": dict(annotation),
+            "summary": note.summary if note is not None else None,
+            "value": note.value if note is not None else None,
+            "topics": list(note.topics) if note is not None else [],
+            "item_kind": note.kind if note is not None else None,
+            "item_confidence": note.confidence if note is not None else None,
+            "note_evidence": note.evidence if note is not None else None,
+            "described": note is not None,
         }
 
     def _build_payload(self) -> dict[str, object]:
@@ -662,6 +678,24 @@ main.wrap[hidden] { display: none; }
   background: var(--surface-2); color: var(--text-muted);
 }
 .tag.more { color: var(--text-faint); }
+.tag.topic { background: var(--accent-soft); color: var(--accent); }
+.summary {
+  margin: 6px 0 0; font-size: 12px; line-height: 1.35; color: var(--text-muted);
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.nd-badge {
+  display: inline-block; margin-top: 6px; font-size: 10px; padding: 1px 6px;
+  border-radius: 5px; border: 1px dashed var(--line); color: var(--text-faint);
+}
+.dknow { border-left: 2px solid var(--accent); padding-left: 10px; }
+.dknow p { margin: 4px 0 0; font-size: 13px; line-height: 1.45; }
+.dquote {
+  margin: 6px 0 0; padding: 6px 10px; border-radius: 7px; font-size: 12px;
+  background: var(--surface-2); color: var(--text-muted); border-left: 2px solid var(--line);
+}
+.pwhy { margin: 6px 0 0; font-size: 12px; color: var(--text-muted); }
+.cgroup { margin: 10px 0 0; font-size: 13px; letter-spacing: .02em; color: var(--text-muted); }
+.check { flex-direction: row; align-items: center; gap: 6px; }
 .why {
   margin: 6px 0 0; font-size: 11.5px; padding: 4px 8px; border-radius: 7px;
   background: var(--accent-soft); color: var(--accent);
@@ -910,6 +944,13 @@ main.wrap[hidden] { display: none; }
         <option value="done">done</option>
       </select>
     </label>
+    <label>Описание
+      <select id="f-described">
+        <option value="">Любые</option>
+        <option value="described">описанные</option>
+        <option value="undescribed">без описания</option>
+      </select>
+    </label>
     <label>Сортировка
       <select id="f-sort">
         <option value="post-desc">сначала свежие посты</option>
@@ -939,6 +980,9 @@ main.wrap[hidden] { display: none; }
   <div class="filters">
     <label>Проект
       <select id="p-project"></select>
+    </label>
+    <label class="check">Показывать low
+      <input type="checkbox" id="p-show-low">
     </label>
     <span class="result-count" id="p-result-count"></span>
   </div>
@@ -971,6 +1015,7 @@ main.wrap[hidden] { display: none; }
   var fKind = document.getElementById('f-kind');
   var fStatus = document.getElementById('f-status');
   var fNoteStatus = document.getElementById('f-note-status');
+  var fDescribed = document.getElementById('f-described');
   var fSort = document.getElementById('f-sort');
   var fGroup = document.getElementById('f-group');
   var resultCount = document.getElementById('result-count');
@@ -980,6 +1025,7 @@ main.wrap[hidden] { display: none; }
   var viewArchive = document.getElementById('view-archive');
   var viewProjects = document.getElementById('view-projects');
   var pProject = document.getElementById('p-project');
+  var pShowLow = document.getElementById('p-show-low');
   var pGrid = document.getElementById('p-grid');
   var pResultCount = document.getElementById('p-result-count');
 
@@ -1269,7 +1315,15 @@ main.wrap[hidden] { display: none; }
     if (item.stats.plays != null) { meta.appendChild(metaItem('play', fmtInt(item.stats.plays))); }
     if (item.stats.likes != null) { meta.appendChild(metaItem('heart', fmtInt(item.stats.likes))); }
     if (meta.childNodes.length) { body.appendChild(meta); }
-    if (item.hashtags.length) {
+    if (item.summary) { body.appendChild(el('p', 'summary', item.summary)); }
+    var topics = item.topics || [];
+    if (topics.length) {
+      var chips = el('div', 'tags');
+      topics.slice(0, 4).forEach(function (t) {
+        chips.appendChild(el('span', 'tag topic', t));
+      });
+      body.appendChild(chips);
+    } else if (item.hashtags.length) {
       var tags = el('div', 'tags');
       item.hashtags.slice(0, 3).forEach(function (t) {
         tags.appendChild(el('span', 'tag', '#' + t));
@@ -1279,6 +1333,7 @@ main.wrap[hidden] { display: none; }
       }
       body.appendChild(tags);
     }
+    if (!item.described) { body.appendChild(el('span', 'nd-badge', 'не описано')); }
     if (ann.why_saved) { body.appendChild(el('p', 'why', ann.why_saved)); }
 
     card.appendChild(thumb);
@@ -1339,6 +1394,21 @@ main.wrap[hidden] { display: none; }
     return null;
   }
 
+  function candidatesForSource(sourceId) {
+    var out = [];
+    var projects = (data.registry && data.registry.projects) || [];
+    projects.forEach(function (p) {
+      (p.candidates || []).forEach(function (c) {
+        (c.mentions || []).forEach(function (m) {
+          if (m.source_id === sourceId) {
+            out.push({ project: p.name || p.project_id, cand: c, mention: m });
+          }
+        });
+      });
+    });
+    return out;
+  }
+
   function currentCandidate() {
     return state.candidateId ? candidateById(state.candidateId) : null;
   }
@@ -1362,6 +1432,7 @@ main.wrap[hidden] { display: none; }
       meta.appendChild(el('span', 'tag', 'устарел'));
     }
     body.appendChild(meta);
+    if (cand.reason) { body.appendChild(el('p', 'pwhy', cand.reason)); }
     if (cand.mentions.length) {
       body.appendChild(el('p', 'pquote', cand.mentions[0].quote));
     }
@@ -1380,14 +1451,30 @@ main.wrap[hidden] { display: none; }
   function renderProjects() {
     pGrid.textContent = '';
     var project = projectById(state.projectId);
-    var candidates = project ? project.candidates : [];
-    if (!candidates.length) {
-      pGrid.appendChild(el('p', 'empty', 'Пока нет кандидатов — запусти registry-extract'));
+    var all = project ? project.candidates : [];
+    var showLow = pShowLow && pShowLow.checked;
+    var candidates = all.filter(function (c) { return showLow || c.fit !== 'low'; });
+    if (!all.length) {
+      pGrid.appendChild(el('p', 'empty',
+        'Пока нет кандидатов. Запустите sourcefolio registry-extract, затем registry-build.'));
       pResultCount.textContent = '0 кандидатов';
       return;
     }
-    candidates.forEach(function (cand) { pGrid.appendChild(buildCandidateCard(cand)); });
-    pResultCount.textContent = 'Кандидатов: ' + candidates.length;
+    if (!candidates.length) {
+      pGrid.appendChild(el('p', 'empty',
+        'Все ' + all.length + ' кандидатов ниже порога — включите показ слабых.'));
+    }
+    ['high', 'medium', 'low'].forEach(function (fit) {
+      var group = candidates.filter(function (c) { return c.fit === fit; });
+      if (!group.length) { return; }
+      var head = el('h3', 'cgroup', fitLabel(fit) + ' · ' + group.length);
+      head.style.gridColumn = '1 / -1';
+      pGrid.appendChild(head);
+      group.forEach(function (cand) { pGrid.appendChild(buildCandidateCard(cand)); });
+    });
+    var hidden = all.length - candidates.length;
+    pResultCount.textContent = 'Кандидатов: ' + candidates.length +
+      (hidden ? ' (скрыто ' + hidden + ' low)' : '');
   }
 
   function switchView(view) {
@@ -1404,15 +1491,18 @@ main.wrap[hidden] { display: none; }
     if (archive) { render(false); } else { renderProjects(); }
   }
 
-  function matches(item, term, collection, kind, status, noteStatus) {
+  function matches(item, term, collection, kind, status, noteStatus, described) {
     if (collection && item.collections.indexOf(collection) === -1) { return false; }
     if (kind && item.kind !== kind) { return false; }
     if (status && item.status !== status) { return false; }
+    if (described === 'described' && !item.described) { return false; }
+    if (described === 'undescribed' && item.described) { return false; }
     var ann = annotation(item);
     if (noteStatus && ann.status !== noteStatus) { return false; }
     if (!term) { return true; }
     var hay = [item.display_title, item.title, item.snippet, item.description, item.author,
       item.external_id, item.collections.join(' '), item.hashtags.join(' '),
+      item.summary, item.value, (item.topics || []).join(' '),
       ann.my_title, ann.why_saved, ann.note_preview]
       .filter(Boolean).join(' ').toLowerCase();
     return hay.indexOf(term) !== -1;
@@ -1422,7 +1512,7 @@ main.wrap[hidden] { display: none; }
     var term = q.value.trim().toLowerCase();
     return data.items.filter(function (it) {
       return matches(it, term, fCollection.value, fKind.value, fStatus.value,
-        fNoteStatus.value);
+        fNoteStatus.value, fDescribed.value);
     });
   }
 
@@ -1460,7 +1550,20 @@ main.wrap[hidden] { display: none; }
       grid.appendChild(buildCard(it));
     });
     if (!items.length) {
-      grid.appendChild(el('p', 'empty', 'Ничего не найдено.'));
+      var empty = el('div', 'empty');
+      empty.style.gridColumn = '1 / -1';
+      if (!data.items.length) {
+        empty.appendChild(el('p', null, 'Архив пуст.'));
+        empty.appendChild(el('p', null, '1. Загрузить коллекции:'));
+        empty.appendChild(el('code', null, 'sourcefolio import-collections export.json'));
+        empty.appendChild(el('p', null, '2. Описать элементы и проставить теги:'));
+        empty.appendChild(el('code', null, 'sourcefolio item-note'));
+        empty.appendChild(el('p', null, '3. Найти кандидатов для проектов:'));
+        empty.appendChild(el('code', null, 'sourcefolio registry-extract'));
+      } else {
+        empty.appendChild(el('p', null, 'Ничего не найдено.'));
+      }
+      grid.appendChild(empty);
     }
     resultCount.textContent = 'Показано ' + slice.length + ' из ' + items.length;
     if (!grouped && items.length > state.shown) {
@@ -1668,6 +1771,52 @@ main.wrap[hidden] { display: none; }
       info.appendChild(actions);
     }
     body.appendChild(info);
+
+    if (item.summary) {
+      var know = el('section', 'dsec dknow');
+      know.appendChild(el('h3', null, 'Суть'));
+      know.appendChild(el('p', null, item.summary));
+      if (item.item_kind || item.item_confidence) {
+        know.appendChild(el('p', 'hint', 'тип: ' + (item.item_kind || '—') +
+          ' · уверенность: ' + (item.item_confidence || '—')));
+      }
+      body.appendChild(know);
+    }
+    if (item.value || item.note_evidence) {
+      var val = el('section', 'dsec block');
+      val.appendChild(el('h3', null, 'Что взять'));
+      if (item.value) { val.appendChild(el('p', null, item.value)); }
+      if (item.note_evidence) {
+        val.appendChild(el('p', 'dquote', '«' + item.note_evidence + '»'));
+      }
+      body.appendChild(val);
+    }
+    var topics = item.topics || [];
+    if (topics.length) {
+      var tsec = el('section', 'dsec block');
+      tsec.appendChild(el('h3', null, 'Теги'));
+      var tchips = el('div', 'dtags');
+      topics.forEach(function (t) { tchips.appendChild(el('span', 'tag topic', t)); });
+      tsec.appendChild(tchips);
+      body.appendChild(tsec);
+    } else if (!item.described) {
+      var noNote = el('section', 'dsec block');
+      noNote.appendChild(el('h3', null, 'Нет описания'));
+      noNote.appendChild(el('p', 'hint', 'Запустите команду описания, затем обновите страницу:'));
+      noNote.appendChild(el('code', null, 'sourcefolio item-note'));
+      body.appendChild(noNote);
+    }
+    var where = candidatesForSource(item.source_id);
+    if (where.length) {
+      var wsec = el('section', 'dsec block');
+      wsec.appendChild(el('h3', null, 'Куда'));
+      where.slice(0, 4).forEach(function (m) {
+        wsec.appendChild(el('p', 'pwhy',
+          m.project + ' · ' + fitLabel(m.mention.fit) + ' · ' + m.cand.title));
+        wsec.appendChild(el('p', 'dquote', '«' + m.mention.quote + '»'));
+      });
+      body.appendChild(wsec);
+    }
 
     body.appendChild(buildTriageSection(item));
     body.appendChild(buildNoteSection(item, ann));
@@ -2204,6 +2353,9 @@ main.wrap[hidden] { display: none; }
     if (!button) { return; }
     switchView(button.getAttribute('data-view'));
   });
+  if (pShowLow) {
+    pShowLow.addEventListener('change', function () { renderProjects(); });
+  }
   pProject.addEventListener('change', function () {
     persistSelect(pProject, PROJECT_KEY);
     state.projectId = pProject.value;
@@ -2220,6 +2372,7 @@ main.wrap[hidden] { display: none; }
   fKind.addEventListener('change', function () { render(true); });
   fStatus.addEventListener('change', function () { render(true); });
   fNoteStatus.addEventListener('change', function () { syncTriage(); render(true); });
+  fDescribed.addEventListener('change', function () { render(true); });
   fSort.addEventListener('change', function () {
     persistSelect(fSort, SORT_KEY);
     render(true);

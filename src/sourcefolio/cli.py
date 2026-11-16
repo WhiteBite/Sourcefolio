@@ -1042,6 +1042,7 @@ def _render_ui(args: argparse.Namespace) -> int:
         store=store,
         extractions=FileSystemExtractionRepository(derived_root),
         notes=FileSystemHumanNoteStore(vault_root / "ideas"),
+        item_notes=FileSystemItemNoteStore(derived_root),
         limit=args.limit,
         registry=builder,
     )
@@ -1081,6 +1082,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         store=FileSystemProjectionStore(vault_root / "_generated" / "sourcefolio"),
         extractions=FileSystemExtractionRepository(derived_root),
         notes=FileSystemHumanNoteStore(vault_root / "ideas"),
+        item_notes=FileSystemItemNoteStore(derived_root),
         uri_prefix="/artifacts/",
         registry=builder,
     )

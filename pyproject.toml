@@ -53,6 +53,9 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["RUF012"]
 
+[tool.ruff.lint.per-file-ignores]
+"src/sourcefolio/application/ui_view.py" = ["RUF001"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

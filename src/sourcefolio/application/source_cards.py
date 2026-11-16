@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import JsonValue
 
 from sourcefolio.application.extraction_ports import ExtractionRepository
-from sourcefolio.application.item_note import ItemNoteStore
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.markdown import (
     escape,
@@ -25,6 +25,18 @@ from sourcefolio.application.saved_index import (
 from sourcefolio.domain.source import ArtifactRef, SourcePacket
 
 _MAX_COMMENTS = 10
+
+
+def _card_title(packet: SourcePacket) -> str:
+    if packet.title:
+        return packet.title
+    saved = saved_index(packet)
+    description = saved_str(saved, "desc") or ""
+    for line in description.splitlines():
+        cleaned = " ".join(line.split())
+        if cleaned and not cleaned.startswith("#"):
+            return cleaned[:120]
+    return f"{packet.source.kind.value} {packet.source.external_id or packet.source_id[:12]}"
 
 
 def _link(url: str, label: str) -> str:
@@ -78,10 +90,61 @@ class SourceCardProjection:
 
     def rebuild(self) -> int:
         latest = latest_capture_per_source(self._packets.iter_packets())
-        return self._store.replace_namespace(
-            self.NAMESPACE,
-            (self.render(packet) for packet in latest.values()),
+        packets = sorted(
+            latest.values(),
+            key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id),
         )
+        documents = [self.render(packet) for packet in packets]
+        self._store.replace_namespace(self.NAMESPACE, (*documents, self._index(packets)))
+        return len(documents)
+
+    def _index(self, packets: list[SourcePacket]) -> GeneratedDocument:
+        described = [packet for packet in packets if self._note_for(packet) is not None]
+        lines = [
+            "---",
+            generated_frontmatter(
+                {
+                    "title": "Источники",
+                    "card_count": len(packets),
+                    "described_count": len(described),
+                },
+                schema_version="source-card-index/v1",
+                generator_version="1",
+            ),
+            "---",
+            "",
+            "# Источники",
+            "",
+            *generated_callout(
+                "Rebuilt from immutable source packets. Human notes live outside this namespace."
+            ),
+            "",
+            f"Описано: {len(described)} из {len(packets)}.",
+            "",
+            "| Дата | Автор | Что это | Теги | Карточка |",
+            "|---|---|---|---|---|",
+        ]
+        for packet in packets:
+            note = self._note_for(packet)
+            saved = saved_index(packet)
+            date = (saved_str(saved, "post_created_at") or packet.captured_at.date().isoformat())[
+                :10
+            ]
+            author = saved_str(saved, "author") or "—"
+            about = (note.summary if note is not None else "") or _card_title(packet)
+            topics = ", ".join(note.topics) if note is not None else ""
+            link = f"[[{packet.capture_id}|{escape(about[:60])}]]"
+            lines.append(
+                f"| {escape(date, table=True)} | {escape(author, table=True)} | "
+                f"{escape(about[:120], table=True)} | {escape(topics, table=True)} | {link} |"
+            )
+        lines.append("")
+        return GeneratedDocument(path="index.md", content="\n".join(lines))
+
+    def _note_for(self, packet: SourcePacket) -> ItemNote | None:
+        if self._notes is None:
+            return None
+        return self._notes.for_capture(packet.capture_id)
 
     def render(self, packet: SourcePacket) -> GeneratedDocument:
         records = tuple(

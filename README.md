@@ -335,6 +335,7 @@ Human-зона:
 Generated-зона `<vault>/_generated/sourcefolio/`:
 
 - `source-cards/`, `overview/`, `collections/`, `dashboards/`, `llm-catalog/`, `repos/`: как описано выше.
+- `source-cards/index.md` — человеческий вход в карточки: дата, автор, краткое описание, теги и ссылка; сами карточки лежат по `<source_id>/<capture_id>.md`, ID уникальны и не меняются.
 - `entities/`: по одной заметке на GitHub-репозиторий (`<owner>__<repo>.md`, `type: repo`, `provenance: external_observation`). Метаданные берутся из кэша `repo-catalog`, плюс число упомянувших источников и связанные проекты.
 - `graph/index.md`: knowledge graph на Mermaid (`type: graph`) с проектами, идеями, коллекциями, репозиториями и кандидатами реестра. Строится из всех последних захватов (project→collection→idea→repo), а не только из совпадений `project-fit`; рёбра project→idea упорядочены по релевантности и ограничены. На проект добавляется до 8 узлов кандидатов с рёбрами project→candidate; подписи узлов несут статус решения, frontmatter сообщает `idea_shown` / `idea_total` / `idea_truncated` и `candidate_count` / `candidate_total` / `candidate_truncated`, а секция Links содержит блок `### Candidates` со ссылками на registry-заметку проекта. Рендерится без плагинов.
 - `decisions/index.md`: индекс human-решений (`decision-index/v1`) со ссылками на заметки в `decisions/`.
@@ -525,6 +526,8 @@ sourcefolio serve \
 ```
 
 Сервер слушает только `127.0.0.1`, печатает `{url, sources, vault}` и останавливается по Ctrl+C. `GET /` — та же проекция, что у `render-ui`; `GET /artifacts/<art_...>` — артефакт с `Accept-Ranges`; `POST /api/note` принимает `source_id`, `status` (`inbox`/`keep`/`drop`/`done`), `my_title`, `why_saved` и `clear` и требует заголовок `X-Sourcefolio: 1` (иначе 403) — это защита от записи со сторонних страниц. Правки идут в human-заметки `<vault>/ideas/<source_id>.md`, generated-зона не перезаписывается. После сохранения заголовок и статус на карточке и в drawer обновляются без перезагрузки; чтение заметки в Obsidian подхватывает изменения при следующем открытии.
+
+Карточка и drawer читают `item-note`: в сетке видно одну строку разбора, теги-домены, тип и уверенность, а элементы без заметки помечены «не описано» и отсекаются фильтром «Описание». В drawer порядок такой: Суть → Что взять (с цитатой-основанием) → Теги → Куда (проект, fit и цитата из реестра) → дальше triage, описание, медиа, провенанс и артефакты. Если элемент не описан, drawer прямо предлагает команду `sourcefolio item-note`. Вид «Проекты» группирует кандидатов по fit, скрывает `low` по умолчанию (переключатель «Показывать low») и показывает причину и цитату, а не только URL.
 
 ## MCP-сервер
 

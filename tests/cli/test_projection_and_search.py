@@ -43,7 +43,11 @@ def test_obsidian_projection_and_search_cli(tmp_path: Path, capsys) -> None:
     assert projection["repo_node_documents"] == 0
     assert projection["graph_documents"] == 1
     assert projection["decision_documents"] == 1
-    cards = list((vault / "_generated" / "sourcefolio" / "source-cards").rglob("*.md"))
+    cards = [
+        path
+        for path in (vault / "_generated" / "sourcefolio" / "source-cards").rglob("*.md")
+        if path.name != "index.md"
+    ]
     assert len(cards) == 3
     generated = vault / "_generated" / "sourcefolio"
     assert (generated / "entities").is_dir()
