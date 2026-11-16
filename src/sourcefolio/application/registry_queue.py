@@ -66,6 +66,7 @@ class RegistryQueue:
     snapshot_id: str | None
     generated_at: str | None
     projects: tuple[ProjectQueue, ...]
+    hidden_by_fit: int = 0
 
 
 def _effective_status_rank(status: DecisionStatus, outcome: str | None) -> int:
@@ -119,6 +120,7 @@ class RegistryQueueBuilder:
         project_ids: Iterable[str] = (),
         status: DecisionStatus | None = None,
         limit: int | None = None,
+        min_fit: FitLevel | None = None,
     ) -> RegistryQueue:
         snapshot = self._snapshots.load_latest()
         if snapshot is None:
@@ -135,8 +137,12 @@ class RegistryQueueBuilder:
         decisions = {decision.candidate_id: decision for decision in self._resolve_decisions()}
         latest_captures = self._resolve_latest_captures()
         grouped: dict[str, list[tuple[Candidate, QueueCandidate, DecisionStatus]]] = {}
+        hidden_by_fit = 0
         for candidate in snapshot.candidates:
             if allowed_projects and candidate.project_id not in allowed_projects:
+                continue
+            if min_fit is not None and _FIT_RANK[candidate.fit] < _FIT_RANK[min_fit]:
+                hidden_by_fit += 1
                 continue
             decision = decisions.get(candidate.candidate_id)
             candidate_status = decision.status if decision is not None else DecisionStatus.INBOX
@@ -183,6 +189,7 @@ class RegistryQueueBuilder:
             snapshot_id=snapshot.snapshot_id,
             generated_at=snapshot.generated_at.isoformat(),
             projects=tuple(projects_out),
+            hidden_by_fit=hidden_by_fit,
         )
 
     def _resolve_decisions(self) -> Iterable[CandidateDecision]:

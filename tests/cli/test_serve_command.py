@@ -447,7 +447,12 @@ def test_registry_api_returns_empty_queue(served: tuple[str, Path]) -> None:
 
     assert status == 200
     assert headers["Content-Type"].startswith("application/json")
-    assert json.loads(body) == {"snapshot_id": None, "generated_at": None, "projects": []}
+    assert json.loads(body) == {
+        "snapshot_id": None,
+        "generated_at": None,
+        "hidden_by_fit": 0,
+        "projects": [],
+    }
 
 
 def test_candidate_api_requires_header(served_registry: tuple[str, Path, str]) -> None:

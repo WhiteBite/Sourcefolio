@@ -17,6 +17,7 @@ from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.application import registry_extract
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore
 from sourcefolio.application.project_fit import Project
 from sourcefolio.application.registry_extract import (
     RegistryExtractor,
@@ -157,6 +158,7 @@ def extractor(
     extractions: FakeExtractions | None = None,
     clock: Callable[[], datetime] | None = None,
     model: str = "test-model",
+    notes: ItemNoteStore | None = None,
 ) -> RegistryExtractor:
     return RegistryExtractor(
         packets=FileSystemSourcePacketRepository(root),
@@ -169,6 +171,7 @@ def extractor(
         model=model,
         clock=clock or (lambda: NOW),
         retry_backoff_seconds=0.0,
+        notes=notes,
     )
 
 
@@ -981,3 +984,48 @@ def test_report_to_dict_matches_cli_shape_and_is_json_serializable(tmp_path: Pat
     }
     assert item["status"] == "processed"
     assert item["verdict"] == RouteVerdict.CANDIDATE.value
+
+
+class FakeNoteStore:
+    def __init__(self, note: ItemNote | None) -> None:
+        self._note = note
+
+    def save(self, note: ItemNote) -> None:
+        raise AssertionError("routing must not write notes")
+
+    def for_capture(self, capture_id: str) -> ItemNote | None:
+        if self._note is not None and self._note.capture_id == capture_id:
+            return self._note
+        return None
+
+    def iter_all(self) -> tuple[ItemNote, ...]:
+        return () if self._note is None else (self._note,)
+
+
+def test_item_note_is_injected_into_route_prompt(tmp_path: Path) -> None:
+    packet = add_packet(tmp_path, "one", desc=DESCRIPTION)
+    note = ItemNote(
+        source_id=packet.source_id,
+        capture_id=packet.capture_id,
+        model="test-model",
+        prompt_fingerprint="fp123",
+        created_at=NOW,
+        summary="Обзор Alpha Tool про работу над текстом",
+        value="Можно взять как библиотеку",
+        topics=("text", "tools"),
+        kind="library",
+        confidence="high",
+    )
+    client = FakeChatClient({"Alpha Tool": candidate([])})
+
+    report = extractor(tmp_path, client, notes=FakeNoteStore(note)).run(
+        RegistryExtractQuery(projects=SINGLE, collections=("Нейронки",))
+    )
+
+    assert report.routes_processed == 1
+    prompt = client.prompts[0]
+    assert "Structured note (agent inference from the same item):" in prompt
+    assert "Summary: Обзор Alpha Tool про работу над текстом" in prompt
+    assert "Value: Можно взять как библиотеку" in prompt
+    assert "Topics: text, tools" in prompt
+    assert "Kind: library (confidence: high)" in prompt

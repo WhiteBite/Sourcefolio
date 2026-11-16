@@ -485,6 +485,33 @@ def test_limit_truncates_per_project() -> None:
         assert limited_project.candidates == (unlimited_project.candidates[0],)
 
 
+def test_min_fit_hides_low_candidates_and_counts_them() -> None:
+    routes = [
+        make_route(
+            index=1,
+            project_id="midas",
+            mentions=(
+                make_mention(key="midas/high", quote="midas high mention", fit=FitLevel.HIGH),
+            ),
+            pre_rank=5,
+        ),
+        make_route(
+            index=2,
+            project_id="midas",
+            mentions=(make_mention(key="midas/low", quote="midas low mention", fit=FitLevel.LOW),),
+            pre_rank=1,
+        ),
+    ]
+    snapshot = build_snapshot(routes)
+    builder = make_queue_builder(snapshot, routes)
+
+    filtered = builder.build(min_fit=FitLevel.MEDIUM)
+
+    assert candidate_keys(filtered) == ["midas/high"]
+    assert filtered.hidden_by_fit == 1
+    assert builder.build().hidden_by_fit == 0
+
+
 def test_no_snapshot_yields_empty_queue() -> None:
     builder = RegistryQueueBuilder(
         snapshots=FakeSnapshotStore(),

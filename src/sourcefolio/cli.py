@@ -153,6 +153,7 @@ from sourcefolio.domain.registry import (
     CandidateDecision,
     CandidateKind,
     DecisionStatus,
+    FitLevel,
     RegistryRoute,
     RegistrySnapshot,
 )
@@ -1593,6 +1594,7 @@ def _registry_extract(args: argparse.Namespace) -> int:
         model=config.model,
         clock=lambda: datetime.now(UTC),
         progress=lambda line: print(line, file=sys.stderr),
+        notes=FileSystemItemNoteStore(derived_root),
     ).run(
         RegistryExtractQuery(
             projects=projects,
@@ -1700,6 +1702,7 @@ def _registry_queue(args: argparse.Namespace) -> int:
         project_ids=tuple(args.project or ()),
         status=DecisionStatus(args.status) if args.status else None,
         limit=args.limit,
+        min_fit=FitLevel(args.min_fit) if args.min_fit else None,
     )
     documents = RegistryViewProjection(generated_prefix="_generated/sourcefolio").render(queue)
     if not args.dry_run:
@@ -2747,6 +2750,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=tuple(item.value for item in DecisionStatus),
     )
     registry_queue.add_argument("--limit", type=int, help="cap candidates per project")
+    registry_queue.add_argument(
+        "--min-fit",
+        choices=tuple(item.value for item in FitLevel),
+        help="hide candidates below this fit level",
+    )
     registry_queue.add_argument(
         "--format",
         dest="format",

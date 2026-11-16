@@ -11,6 +11,7 @@ from pydantic import JsonValue
 
 from sourcefolio.application.entity_extraction import iter_repositories
 from sourcefolio.application.extraction_ports import ExtractionRepository
+from sourcefolio.application.item_note import ItemNoteStore
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
 from sourcefolio.application.llm_text import extract_json_object
@@ -115,6 +116,7 @@ class _FieldTexts:
     comments: tuple[str, ...]
     ocr: tuple[tuple[str, str], ...]
     caption: tuple[tuple[str, str], ...]
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,7 @@ def _signal_length(texts: _FieldTexts) -> int:
         + sum(len(comment.strip()) for comment in texts.comments)
         + sum(len(text.strip()) for _, text in texts.ocr)
         + sum(len(text.strip()) for _, text in texts.caption)
+        + len(texts.note.strip())
     )
 
 
@@ -165,6 +168,9 @@ def _build_user_prompt(packet: SourcePacket, project: Project, texts: _FieldText
     lines.append(f"URL: {packet.source.canonical_url or 'unknown'}")
     if packet.title:
         lines.append(f"Title: {packet.title}")
+    if texts.note:
+        lines.append("Structured note (agent inference from the same item):")
+        lines.append(texts.note)
     lines.append(f"Description: {texts.description}")
     if any(comment.strip() for comment in texts.comments):
         lines.append("Comments:")
@@ -435,6 +441,7 @@ class RegistryExtractor:
         clock: Callable[[], datetime],
         retry_backoff_seconds: float = 0.0,
         progress: Callable[[str], None] | None = None,
+        notes: ItemNoteStore | None = None,
     ) -> None:
         self._packets = packets
         self._artifacts = artifacts
@@ -447,6 +454,7 @@ class RegistryExtractor:
         self._clock = clock
         self._retry_backoff = retry_backoff_seconds
         self._progress = progress
+        self._notes = notes
 
     def run(self, query: RegistryExtractQuery) -> RegistryExtractReport:
         projects = self._selected_projects(query)
@@ -705,7 +713,22 @@ class RegistryExtractor:
             comments=comments,
             ocr=self._ocr(packet.capture_id, query.max_ocr_kb),
             caption=self._caption(packet, query.max_caption_kb),
+            note=self._note(packet.capture_id),
         )
+
+    def _note(self, capture_id: CaptureId) -> str:
+        if self._notes is None:
+            return ""
+        note = self._notes.for_capture(capture_id)
+        if note is None:
+            return ""
+        parts = [f"Summary: {note.summary}"]
+        if note.value:
+            parts.append(f"Value: {note.value}")
+        if note.topics:
+            parts.append(f"Topics: {', '.join(note.topics)}")
+        parts.append(f"Kind: {note.kind} (confidence: {note.confidence})")
+        return "\n".join(parts)
 
     def _ocr(self, capture_id: CaptureId, max_ocr_kb: int) -> tuple[tuple[str, str], ...]:
         segments: list[tuple[str, str]] = []

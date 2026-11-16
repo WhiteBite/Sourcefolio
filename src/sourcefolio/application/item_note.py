@@ -15,6 +15,7 @@ from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
 from sourcefolio.application.llm_text import extract_json_object
 from sourcefolio.application.ports import SourcePacketRepository
+from sourcefolio.application.registry_rank import rank_captures
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
 from sourcefolio.domain.source import CaptureId, SourceId, SourcePacket
 
@@ -429,13 +430,22 @@ class ItemNoteRunner:
     def _select(self, query: ItemNoteQuery) -> list[SourcePacket]:
         latest = latest_capture_per_source(self._packets.iter_packets())
         collections = {name.casefold() for name in query.collections}
+        ranked = rank_captures(
+            latest.values(),
+            self._extractions,
+            max_ocr_kb=query.max_ocr_kb,
+        )
+        order = {score.capture_id: position for position, score in enumerate(ranked)}
         selected = [
             packet
             for packet in latest.values()
-            if not collections
-            or collections & {collection.name.casefold() for collection in packet.collections}
+            if packet.capture_id in order
+            and (
+                not collections
+                or collections & {collection.name.casefold() for collection in packet.collections}
+            )
         ]
-        selected.sort(key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id))
+        selected.sort(key=lambda packet: order[packet.capture_id])
         if query.limit is not None:
             selected = selected[: query.limit]
         return selected

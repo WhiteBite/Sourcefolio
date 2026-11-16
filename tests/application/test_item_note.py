@@ -289,6 +289,21 @@ def test_item_note_respects_limit(tmp_path: Path) -> None:
     assert len(notes.saved) == 1
 
 
+def test_item_note_prefers_pre_ranked_items(tmp_path: Path) -> None:
+    add_packet(tmp_path, "plain", desc="#promo #hashtags")
+    add_packet(
+        tmp_path, "rich", desc="https://github.com/owner/repo agent harness, pip install mcp-server"
+    )
+    client = FakeChatClient()
+    item_runner, _, _ = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",), limit=1))
+
+    assert report.items_scanned == 1
+    assert "https://github.com/owner/repo" in client.calls[0][1]
+    assert "#promo" not in client.calls[0][1]
+
+
 def test_item_note_counts_low_confidence(tmp_path: Path) -> None:
     add_packet(tmp_path, "one")
     payload = dict(GOOD)

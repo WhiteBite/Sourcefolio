@@ -436,7 +436,7 @@ def test_ui_view_embeds_registry_queue(tmp_path: Path) -> None:
     payload = extract_payload(read_page(tmp_path))
     registry = payload["registry"]
     assert isinstance(registry, dict)
-    assert set(registry) == {"snapshot_id", "generated_at", "projects"}
+    assert set(registry) == {"snapshot_id", "generated_at", "projects", "hidden_by_fit"}
     assert registry["snapshot_id"].startswith("snap_")
     assert registry["generated_at"] == NOW.isoformat()
 

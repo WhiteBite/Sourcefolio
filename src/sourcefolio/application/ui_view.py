@@ -201,6 +201,7 @@ def registry_view(queue: RegistryQueue) -> dict[str, object]:
     return {
         "snapshot_id": queue.snapshot_id,
         "generated_at": queue.generated_at,
+        "hidden_by_fit": queue.hidden_by_fit,
         "projects": [
             {
                 "project_id": project.project_id,
