@@ -1324,6 +1324,7 @@ def _item_note(args: argparse.Namespace) -> int:
             refresh=args.refresh,
             dry_run=args.dry_run,
             max_ocr_kb=args.max_ocr_kb,
+            concurrency=args.concurrency,
         )
     )
     output: dict[str, object] = {
@@ -1335,6 +1336,7 @@ def _item_note(args: argparse.Namespace) -> int:
         "skipped_cached": report.skipped_cached,
         "failed": report.failed,
         "low_confidence": report.low_confidence,
+        "concurrency": args.concurrency,
         "dry_run": report.dry_run,
         "notes_root": str(derived_root / FileSystemItemNoteStore.NAMESPACE),
         "results": [
@@ -2274,6 +2276,7 @@ def _build_parser() -> argparse.ArgumentParser:
     item_note.add_argument("--collection", action="append")
     item_note.add_argument("--limit", type=int)
     item_note.add_argument("--max-ocr-kb", type=int, default=20)
+    item_note.add_argument("--concurrency", type=int, default=4)
     item_note.add_argument("--refresh", action="store_true")
     item_note.add_argument("--dry-run", action="store_true")
     item_note.add_argument("--report")

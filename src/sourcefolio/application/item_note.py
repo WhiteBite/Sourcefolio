@@ -4,6 +4,7 @@ import hashlib
 import re
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -228,12 +229,15 @@ class ItemNoteQuery:
     refresh: bool = False
     dry_run: bool = False
     max_ocr_kb: int = 20
+    concurrency: int = 1
 
     def __post_init__(self) -> None:
         if self.limit is not None and self.limit < 1:
             raise ValueError("limit must be at least 1")
         if self.max_ocr_kb < 1:
             raise ValueError("max_ocr_kb must be at least 1")
+        if self.concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -242,6 +246,13 @@ class ItemNoteItemResult:
     capture_id: CaptureId
     status: Literal["processed", "skipped_cached", "failed"]
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class _Processed:
+    result: ItemNoteItemResult
+    low_confidence: int = 0
+    preview: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -346,74 +357,93 @@ class ItemNoteRunner:
 
     def run(self, query: ItemNoteQuery) -> ItemNoteReport:
         selected = self._select(query)
-        results: list[ItemNoteItemResult] = []
-        previews: list[tuple[str, str]] = []
-        low_confidence = 0
         total = len(selected)
-        for position, packet in enumerate(selected, start=1):
-            ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
-            user_prompt = build_item_prompt(packet, ocr_text)
-            key = item_cache_key(packet, user_prompt, model=self._model)
-            fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
-            cached = None
-            if not query.refresh:
-                try:
-                    cached = self._cache.load(key)
-                except Exception:
-                    cached = None
-            if cached is not None:
-                try:
-                    note = ItemNote.from_payload(cached)
-                except (KeyError, ValueError):
-                    note = None
-                if note is not None:
-                    if not query.dry_run:
-                        self._notes.save(note)
-                    low_confidence += note.confidence == "low"
-                    results.append(self._result(packet, "skipped_cached"))
-                    self._emit(position, total, "skipped")
-                    continue
-            if query.dry_run:
-                if len(previews) < _DRY_RUN_PREVIEWS:
-                    previews.append((SYSTEM_PROMPT, user_prompt))
-                results.append(self._result(packet, "processed"))
-                self._emit(position, total, "processed")
-                continue
-            note_text, error = self._complete(user_prompt)
-            if note_text is None:
-                results.append(self._result(packet, "failed", error=error))
-                self._emit(position, total, "failed")
-                continue
-            try:
-                note = ItemNote.from_text(
-                    note_text,
-                    source_id=packet.source_id,
-                    capture_id=packet.capture_id,
-                    model=self._model,
-                    prompt_fingerprint=fingerprint,
-                    evidence_material=user_prompt,
-                    clock=self._clock,
-                )
-            except ValueError as exc:
-                results.append(self._result(packet, "failed", error=str(exc)))
-                self._emit(position, total, "failed")
-                continue
-            self._cache.save(key, note.to_payload())
-            self._notes.save(note)
-            low_confidence += note.confidence == "low"
-            results.append(self._result(packet, "processed"))
-            self._emit(position, total, "processed")
+        if query.concurrency == 1 or query.dry_run or total <= 1:
+            outcomes = [
+                self._process(position, packet, query, total)
+                for position, packet in enumerate(selected, start=1)
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                futures = [
+                    pool.submit(self._process, position, packet, query, total)
+                    for position, packet in enumerate(selected, start=1)
+                ]
+                outcomes = [future.result() for future in futures]
+        results = [outcome.result for outcome in outcomes]
+        previews = [outcome.preview for outcome in outcomes if outcome.preview is not None]
         return ItemNoteReport(
             collections=query.collections,
             model=self._model,
-            items_scanned=len(selected),
+            items_scanned=total,
             processed=sum(item.status == "processed" for item in results),
             skipped_cached=sum(item.status == "skipped_cached" for item in results),
             failed=sum(item.status == "failed" for item in results),
-            low_confidence=low_confidence,
+            low_confidence=sum(outcome.low_confidence for outcome in outcomes),
             dry_run=query.dry_run,
-            previews=tuple(previews),
+            previews=tuple(previews[:_DRY_RUN_PREVIEWS]),
             results=tuple(results),
+        )
+
+    def _process(
+        self,
+        position: int,
+        packet: SourcePacket,
+        query: ItemNoteQuery,
+        total: int,
+    ) -> _Processed:
+        ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
+        user_prompt = build_item_prompt(packet, ocr_text)
+        key = item_cache_key(packet, user_prompt, model=self._model)
+        fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
+        cached = None
+        if not query.refresh:
+            try:
+                cached = self._cache.load(key)
+            except Exception:
+                cached = None
+        if cached is not None:
+            try:
+                note = ItemNote.from_payload(cached)
+            except (KeyError, ValueError):
+                note = None
+            if note is not None:
+                if not query.dry_run:
+                    self._notes.save(note)
+                self._emit(position, total, "skipped")
+                return _Processed(
+                    result=self._result(packet, "skipped_cached"),
+                    low_confidence=int(note.confidence == "low"),
+                )
+        if query.dry_run:
+            self._emit(position, total, "processed")
+            return _Processed(
+                result=self._result(packet, "processed"),
+                preview=(SYSTEM_PROMPT, user_prompt),
+            )
+        note_text, error = self._complete(user_prompt)
+        if note_text is None:
+            self._emit(position, total, "failed")
+            return _Processed(result=self._result(packet, "failed", error=error))
+        try:
+            note = ItemNote.from_text(
+                note_text,
+                source_id=packet.source_id,
+                capture_id=packet.capture_id,
+                model=self._model,
+                prompt_fingerprint=fingerprint,
+                evidence_material=user_prompt,
+                clock=self._clock,
+            )
+        except ValueError as exc:
+            self._emit(position, total, "failed")
+            return _Processed(result=self._result(packet, "failed", error=str(exc)))
+        self._cache.save(key, note.to_payload())
+        self._notes.save(note)
+        self._emit(position, total, "processed")
+        return _Processed(
+            result=self._result(packet, "processed"),
+            low_confidence=int(note.confidence == "low"),
         )
 
     def _complete(self, user_prompt: str) -> tuple[str | None, str | None]:

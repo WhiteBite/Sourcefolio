@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from pydantic import JsonValue
 
 from sourcefolio.adapters.filesystem import (
@@ -302,6 +303,29 @@ def test_item_note_prefers_pre_ranked_items(tmp_path: Path) -> None:
     assert report.items_scanned == 1
     assert "https://github.com/owner/repo" in client.calls[0][1]
     assert "#promo" not in client.calls[0][1]
+
+
+def test_item_note_runs_concurrently_and_keeps_order(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    add_packet(tmp_path, "two")
+    add_packet(tmp_path, "three")
+    client = FakeChatClient()
+    item_runner, _, notes = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",), concurrency=3))
+
+    assert report.items_scanned == 3
+    assert report.processed == 3
+    assert len(client.calls) == 3
+    assert len(notes.saved) == 3
+    capture_ids = [item.capture_id for item in report.results]
+    assert capture_ids == [note.capture_id for note in notes.saved]
+    assert capture_ids == sorted(capture_ids, key=lambda value: capture_ids.index(value))
+
+
+def test_item_note_query_rejects_zero_concurrency() -> None:
+    with pytest.raises(ValueError, match="concurrency"):
+        ItemNoteQuery(concurrency=0)
 
 
 def test_item_note_counts_low_confidence(tmp_path: Path) -> None:
