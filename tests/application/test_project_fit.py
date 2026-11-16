@@ -15,6 +15,7 @@ from sourcefolio.adapters.filesystem import (
 from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
+from sourcefolio.application.item_note import ItemNote
 from sourcefolio.application.project_fit import (
     Project,
     ProjectFitQuery,
@@ -105,6 +106,22 @@ class FakeExtractions:
         return iter(_FakeRecord(text) for text in self._texts)
 
 
+class FakeNoteStore:
+    def __init__(self, note: ItemNote | None = None) -> None:
+        self._note = note
+
+    def save(self, note: ItemNote) -> None:
+        raise AssertionError("project-fit must not write notes")
+
+    def for_capture(self, capture_id: str) -> ItemNote | None:
+        if self._note is not None and self._note.capture_id == capture_id:
+            return self._note
+        return None
+
+    def iter_all(self) -> tuple[ItemNote, ...]:
+        return () if self._note is None else (self._note,)
+
+
 def add_packet(
     root: Path,
     external_id: str,
@@ -155,6 +172,7 @@ def runner(
     *,
     projects: tuple[Project, ...] = PROJECTS,
     extractions: FakeExtractions | None = None,
+    notes: FakeNoteStore | None = None,
 ) -> ProjectFitRunner:
     return ProjectFitRunner(
         packets=FileSystemSourcePacketRepository(root),
@@ -164,6 +182,7 @@ def runner(
         model="test-model",
         projects=projects,
         extractions=extractions,
+        notes=notes,
         clock=lambda: NOW,
         sleep=lambda _: None,
     )
@@ -617,3 +636,40 @@ def test_cache_key_is_model_aware(tmp_path: Path) -> None:
 def test_parse_projects_rejects_invalid_ids(bad_id: str) -> None:
     with pytest.raises(ValueError, match="invalid project id"):
         parse_projects({"projects": [{"id": bad_id, "name": "N", "description": ""}]})
+
+
+def test_project_fit_prompt_includes_item_note(tmp_path: Path) -> None:
+    packet = add_packet(tmp_path, "one", desc="trading bot idea")
+    note = ItemNote(
+        source_id=packet.source_id,
+        capture_id=packet.capture_id,
+        model="test-model",
+        prompt_fingerprint="fp",
+        created_at=NOW,
+        summary="trading bot overview",
+        value="backtest idea",
+        topics=("trading",),
+        kind="idea",
+        confidence="high",
+    )
+    client = FakeChatClient({"trading bot idea": MATCH_MIDAS})
+
+    runner(tmp_path, client, notes=FakeNoteStore(note)).run(
+        ProjectFitQuery(collections=("Нейронки",))
+    )
+
+    prompt = client.prompts[0]
+    assert "Structured note (agent inference from the same item):" in prompt
+    assert "Summary: trading bot overview" in prompt
+    assert "Value: backtest idea" in prompt
+    assert "Topics: trading" in prompt
+    assert "Kind: idea (confidence: high)" in prompt
+
+
+def test_project_fit_prompt_without_note_has_no_block(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one", desc="trading bot idea")
+    client = FakeChatClient({"trading bot idea": MATCH_MIDAS})
+
+    runner(tmp_path, client).run(ProjectFitQuery(collections=("Нейронки",)))
+
+    assert "Structured note" not in client.prompts[0]

@@ -1514,6 +1514,7 @@ def _project_fit(args: argparse.Namespace) -> int:
         model=config.model,
         projects=projects,
         extractions=FileSystemExtractionRepository(derived_root),
+        notes=FileSystemItemNoteStore(derived_root),
         generated_prefix=generated_root.relative_to(vault_root).as_posix(),
         progress=_project_fit_progress,
     ).run(

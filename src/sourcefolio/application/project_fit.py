@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 from pydantic import JsonValue
 
 from sourcefolio.application.extraction_ports import ExtractionRepository
+from sourcefolio.application.item_note import ItemNoteStore, note_prompt_block
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
 from sourcefolio.application.llm_text import extract_json_object
@@ -320,13 +321,21 @@ def _projects_block(projects: tuple[Project, ...]) -> str:
     return "\n".join(lines)
 
 
-def _build_user_prompt(packet: SourcePacket, projects: tuple[Project, ...], ocr_text: str) -> str:
+def _build_user_prompt(
+    packet: SourcePacket,
+    projects: tuple[Project, ...],
+    ocr_text: str,
+    note_text: str = "",
+) -> str:
     saved = saved_index(packet)
     lines = [
         f"URL: {packet.source.canonical_url or 'unknown'}",
         f"Author: {saved_str(saved, 'author') or 'unknown'}",
         f"Description: {saved_str(saved, 'desc') or ''}",
     ]
+    if note_text:
+        lines.append("Structured note (agent inference from the same item):")
+        lines.append(note_text)
     comments = saved_comments(saved)
     if comments:
         lines.append("Comments:")
@@ -581,6 +590,7 @@ class ProjectFitRunner:
         model: str,
         projects: tuple[Project, ...],
         extractions: ExtractionRepository | None = None,
+        notes: ItemNoteStore | None = None,
         generated_prefix: str = "_generated/sourcefolio",
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
@@ -598,6 +608,7 @@ class ProjectFitRunner:
         self._project_ids = frozenset(project.id for project in projects)
         self._projects_key = _projects_key(projects)
         self._extractions = extractions
+        self._notes = notes
         self._generated_prefix = generated_prefix.strip("/")
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep or time.sleep
@@ -613,7 +624,12 @@ class ProjectFitRunner:
         total = len(selected)
         for position, packet in enumerate(selected, start=1):
             ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
-            user_prompt = _build_user_prompt(packet, self._projects, ocr_text)
+            user_prompt = _build_user_prompt(
+                packet,
+                self._projects,
+                ocr_text,
+                self._note_text(packet.capture_id),
+            )
             key = _cache_key(packet, user_prompt, model=self._model)
             cached = None
             if not query.refresh:
@@ -667,6 +683,14 @@ class ProjectFitRunner:
             previews=tuple(previews),
             results=tuple(results),
         )
+
+    def _note_text(self, capture_id: CaptureId) -> str:
+        if self._notes is None:
+            return ""
+        note = self._notes.for_capture(capture_id)
+        if note is None:
+            return ""
+        return note_prompt_block(note)
 
     def _complete(self, user_prompt: str) -> tuple[ProjectFitResult | None, str | None]:
         error: str | None = None
