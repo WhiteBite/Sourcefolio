@@ -68,6 +68,15 @@ mypy src
 
 Внешние инструменты находятся автоматически, без `--executable` и без активации venv: `gallery-dl` и `yt-dlp` (extras `media` и `slides`) ищутся в `PATH`, затем рядом с текущим интерпретатором — extras ставят консольные скрипты именно туда. Tesseract — отдельная нативная установка; на Windows он ищется в `%ProgramFiles%\Tesseract-OCR`, `%ProgramFiles(x86)%\Tesseract-OCR` и `%LOCALAPPDATA%\Programs\Tesseract-OCR`. Языковые данные в комплект не входят: для дефолтного `eng+rus` нужен `rus.traineddata` в tessdata Tesseract, иначе OCR-запись помечается limitation'ом о недостающих языках с подсказкой про `--tessdata-dir`. Флаги `--executable` и `--tessdata-dir` нужны только для нестандартной раскладки.
 
+Проверить окружение одной командой:
+
+```bash
+sourcefolio doctor
+sourcefolio doctor --format markdown
+```
+
+`doctor` показывает, какой инструмент где найден и какой версии (`gallery-dl`, `yt-dlp`, `tesseract` с языками, extras `curl_cffi`/`mcp`), и какие локальные пути отсутствуют (`data/archive`, `data/derived`, `data/vault`, проекты, конфиг модели). `--format markdown` даёт человеческий вид; exit code 1 означает блокер (нет Python 3.12+ или архива), отсутствующий необязательный инструмент печатается как `missing` или `degraded` с подсказкой, что доустановить.
+
 Импортировать synthetic-пример:
 
 ```bash

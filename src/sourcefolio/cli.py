@@ -16,6 +16,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
+from sourcefolio.adapters.doctor_probe import (
+    FileSystemEnvironmentProbe,
+    SubprocessToolProbe,
+)
 from sourcefolio.adapters.filesystem import (
     FileSystemArtifactStore,
     FileSystemHumanNoteStore,
@@ -80,6 +84,11 @@ from sourcefolio.application.decisions import (
     DecisionIndexProjection,
     DecisionScaffolder,
     DecisionSearch,
+)
+from sourcefolio.application.doctor import (
+    Doctor,
+    doctor_to_dict,
+    render_doctor_markdown,
 )
 from sourcefolio.application.evidence_pack import (
     EvidencePackBuilder,
@@ -369,6 +378,24 @@ def _archive_audit(args: argparse.Namespace) -> int:
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0 if report.ok else 1
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    report = Doctor(
+        tools=SubprocessToolProbe(),
+        environment=FileSystemEnvironmentProbe(),
+        archive_dir=Path(args.archive_dir),
+        derived_dir=Path(args.derived_dir),
+        vault=Path(args.vault),
+        projects=Path(args.projects),
+        llm_config=Path(args.llm_config),
+        languages=tuple(args.language.split("+")),
+    ).build()
+    if args.report_format == "markdown":
+        print(render_doctor_markdown(report))
+        return 0 if not report.blocking else 1
+    print(json.dumps(doctor_to_dict(report), ensure_ascii=False, indent=2))
+    return 0 if not report.blocking else 1
 
 
 def _capture_report(args: argparse.Namespace) -> int:
@@ -2126,6 +2153,21 @@ def _build_parser() -> argparse.ArgumentParser:
     capture_report.add_argument("--stale-after-seconds", type=float, default=3600)
     capture_report.add_argument("--recent-errors", type=int, default=20)
     capture_report.set_defaults(handler=_capture_report)
+
+    doctor = subcommands.add_parser(
+        "doctor",
+        help="report which tools, extras and data paths the pipeline can use",
+    )
+    doctor.add_argument("--archive-dir", default="data/archive")
+    doctor.add_argument("--derived-dir", default="data/derived")
+    doctor.add_argument("--vault", default="data/vault")
+    doctor.add_argument("--projects", default="data/projects.json")
+    doctor.add_argument("--llm-config", default="data/llm.json")
+    doctor.add_argument("--language", default="eng+rus")
+    doctor.add_argument(
+        "--format", dest="report_format", choices=("json", "markdown"), default="json"
+    )
+    doctor.set_defaults(handler=_doctor)
 
     inspect = subcommands.add_parser(
         "tiktok-inspect",
