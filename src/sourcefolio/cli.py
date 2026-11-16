@@ -31,6 +31,7 @@ from sourcefolio.adapters.filesystem import (
 )
 from sourcefolio.adapters.filesystem.atomic import ImmutableStoreConflict, write_immutable_bytes
 from sourcefolio.adapters.filesystem.extractions import FileSystemExtractionRepository
+from sourcefolio.adapters.filesystem.item_notes import FileSystemItemNoteStore
 from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
 from sourcefolio.adapters.github import GitHubRepoClient, GitHubRepoConfig
@@ -101,6 +102,7 @@ from sourcefolio.application.evidence_pack_integrity import (
     EvidencePackVerifier,
 )
 from sourcefolio.application.frontmatter import note_body
+from sourcefolio.application.item_note import ItemNoteQuery, ItemNoteRunner
 from sourcefolio.application.knowledge_graph import KnowledgeGraphProjection
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_catalog import LlmCatalogQuery, LlmCatalogRunner
@@ -138,6 +140,7 @@ from sourcefolio.application.search import SearchIndexBuilder
 from sourcefolio.application.search_evaluation import SearchEvaluationSet, SearchEvaluator
 from sourcefolio.application.slides_fetch import FetchSlidesQuery, FetchSlidesRunner
 from sourcefolio.application.source_cards import SourceCardProjection
+from sourcefolio.application.tag_index import TagIndexProjection
 from sourcefolio.application.triage import IdeaScaffolder
 from sourcefolio.application.ui_serve import UiHttpServer
 from sourcefolio.application.ui_view import UiViewProjection, registry_view
@@ -932,11 +935,13 @@ def _project_obsidian(args: argparse.Namespace) -> int:
     packets = FileSystemSourcePacketRepository(archive_root)
     store = FileSystemProjectionStore(generated_root)
     extractions = FileSystemExtractionRepository(derived_root)
+    notes = FileSystemItemNoteStore(derived_root)
     projection = SourceCardProjection(
         packets=packets,
         artifacts=FileSystemArtifactStore(archive_root),
         store=store,
         extractions=extractions,
+        notes=notes,
     )
     documents = projection.rebuild()
     overview_documents = ObsidianOverviewProjection(
@@ -979,6 +984,11 @@ def _project_obsidian(args: argparse.Namespace) -> int:
         store=store,
         note_prefix="",
     ).rebuild()
+    tag_documents = TagIndexProjection(
+        store=store,
+        notes=notes,
+        generated_prefix=generated_prefix,
+    ).rebuild()
     ideas_created = 0
     ideas_skipped = 0
     if args.scaffold_ideas:
@@ -996,6 +1006,7 @@ def _project_obsidian(args: argparse.Namespace) -> int:
         "repo_node_documents": repo_node_documents,
         "graph_documents": graph_documents,
         "decision_documents": decision_documents,
+        "tag_documents": tag_documents,
         "ideas_created": ideas_created,
         "ideas_skipped": ideas_skipped,
         "generated_root": str(generated_root / SourceCardProjection.NAMESPACE),
@@ -1005,6 +1016,7 @@ def _project_obsidian(args: argparse.Namespace) -> int:
         "entities_root": str(generated_root / RepoNodeProjection.NAMESPACE),
         "graph_root": str(generated_root / KnowledgeGraphProjection.NAMESPACE),
         "decisions_root": str(generated_root / DecisionIndexProjection.NAMESPACE),
+        "tags_root": str(generated_root / TagIndexProjection.NAMESPACE),
         "ideas_root": str(vault_root / "ideas"),
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
@@ -1269,6 +1281,87 @@ def _scaffold_ideas(args: argparse.Namespace) -> int:
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
+
+
+def _item_note_progress(position: int, total: int, status: str) -> None:
+    print(f"[{position}/{total}] {status}", file=sys.stderr)
+
+
+def _item_note(args: argparse.Namespace) -> int:
+    config = resolve_llm_config(
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
+    archive_root = Path(args.archive_dir).resolve()
+    derived_root = Path(args.derived_dir).resolve()
+    collections = tuple(args.collection or ())
+    if not collections:
+        print(
+            "no --collection given: describing the latest capture of every source; "
+            "this can be large",
+            file=sys.stderr,
+        )
+    report = ItemNoteRunner(
+        packets=FileSystemSourcePacketRepository(archive_root),
+        client=OpenAIChatClient(
+            OpenAIChatConfig(
+                base_url=config.base_url,
+                api_key=config.api_key,
+                model=config.model,
+            )
+        ),
+        cache=FileSystemLlmCache(derived_root, namespace=ItemNoteRunner.CACHE_NAMESPACE),
+        notes=FileSystemItemNoteStore(derived_root),
+        model=config.model,
+        extractions=FileSystemExtractionRepository(derived_root),
+        progress=_item_note_progress,
+    ).run(
+        ItemNoteQuery(
+            collections=collections,
+            limit=args.limit,
+            refresh=args.refresh,
+            dry_run=args.dry_run,
+            max_ocr_kb=args.max_ocr_kb,
+        )
+    )
+    output: dict[str, object] = {
+        "collections": list(report.collections),
+        "all_collections": not report.collections,
+        "model": report.model,
+        "items_scanned": report.items_scanned,
+        "processed": report.processed,
+        "skipped_cached": report.skipped_cached,
+        "failed": report.failed,
+        "low_confidence": report.low_confidence,
+        "dry_run": report.dry_run,
+        "notes_root": str(derived_root / FileSystemItemNoteStore.NAMESPACE),
+        "results": [
+            {
+                "source_id": item.source_id,
+                "capture_id": item.capture_id,
+                "status": item.status,
+                "error": item.error,
+            }
+            for item in report.results
+        ],
+    }
+    if report.dry_run:
+        print(f"dry-run: {report.items_scanned} item(s) planned", file=sys.stderr)
+        for position, (system_prompt, user_prompt) in enumerate(report.previews, start=1):
+            print(f"--- preview {position} system ---", file=sys.stderr)
+            print(system_prompt, file=sys.stderr)
+            print(f"--- preview {position} user ---", file=sys.stderr)
+            print(user_prompt, file=sys.stderr)
+    if args.report:
+        report_path = Path(args.report).resolve()
+        data = (json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
+        write_immutable_bytes(report_path, data)
+        output["report_path"] = str(report_path)
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 1 if report.failed else 0
 
 
 def _llm_catalog(args: argparse.Namespace) -> int:
@@ -2168,6 +2261,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--format", dest="report_format", choices=("json", "markdown"), default="json"
     )
     doctor.set_defaults(handler=_doctor)
+
+    item_note = subcommands.add_parser(
+        "item-note",
+        help="describe each saved item and tag it for the knowledge base",
+    )
+    item_note.add_argument("--archive-dir", default="data/archive")
+    item_note.add_argument("--derived-dir", default="data/derived")
+    item_note.add_argument("--collection", action="append")
+    item_note.add_argument("--limit", type=int)
+    item_note.add_argument("--max-ocr-kb", type=int, default=20)
+    item_note.add_argument("--refresh", action="store_true")
+    item_note.add_argument("--dry-run", action="store_true")
+    item_note.add_argument("--report")
+    item_note.add_argument("--base-url")
+    item_note.add_argument("--api-key")
+    item_note.add_argument("--model")
+    item_note.set_defaults(handler=_item_note)
 
     inspect = subcommands.add_parser(
         "tiktok-inspect",

@@ -15,6 +15,7 @@ from sourcefolio.adapters.filesystem import (
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
+from sourcefolio.application.item_note import ItemNote
 from sourcefolio.application.projection_types import GeneratedDocument
 from sourcefolio.application.source_cards import SourceCardProjection
 from sourcefolio.domain.common import ActorKind, Provenance
@@ -266,3 +267,55 @@ def test_projection_store_rejects_path_escape(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="escapes"):
         store.replace_namespace("cards", [GeneratedDocument("../manual.md", "bad")])
+
+
+class _FixedNoteStore:
+    def __init__(self, note: ItemNote) -> None:
+        self._note = note
+
+    def save(self, note: ItemNote) -> None:
+        raise AssertionError("card rendering must not write notes")
+
+    def for_capture(self, capture_id: str) -> ItemNote | None:
+        return self._note if capture_id == self._note.capture_id else None
+
+    def iter_all(self) -> tuple[ItemNote, ...]:
+        return (self._note,)
+
+
+def test_source_card_renders_item_note(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet_with_saved_index(archive, "1", {"desc": "MCP-сервер для агентов"})
+    packet = next(FileSystemSourcePacketRepository(archive).iter_packets())
+    note = ItemNote(
+        source_id=packet.source_id,
+        capture_id=packet.capture_id,
+        model="test-model",
+        prompt_fingerprint="abc123",
+        created_at=NOW,
+        summary="Видео про харнесс агентов.",
+        value="Показан MCP-сервер.",
+        topics=("agents", "mcp"),
+        kind="tool",
+        confidence="high",
+        evidence="MCP-сервер",
+    )
+    projection = SourceCardProjection(
+        packets=FileSystemSourcePacketRepository(archive),
+        artifacts=FileSystemArtifactStore(archive),
+        store=FileSystemProjectionStore(tmp_path / "vault" / "_generated" / "sourcefolio"),
+        notes=_FixedNoteStore(note),
+    )
+
+    content = projection.render(packet).content
+    properties = yaml.safe_load(content.split("---", 2)[1])
+
+    assert properties["item_kind"] == "tool"
+    assert properties["item_confidence"] == "high"
+    assert properties["item_topics"] == ["agents", "mcp"]
+    assert properties["item_evidence"] == "MCP-сервер"
+    assert "## Summary" in content
+    assert "Видео про харнесс агентов." in content
+    assert "## Value" in content
+    assert "## Topics" in content
+    assert "`agents`, `mcp`" in content

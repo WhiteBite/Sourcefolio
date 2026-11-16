@@ -51,6 +51,7 @@
 32. `refresh`: последовательный прогон `import-collections` (при `--capture`) → `project-fit` (при `--fit`) → `registry-extract` (при `--registry`) → `registry-build` → `project-obsidian` → `context` → `render-ui` с одним combined JSON; без daemon, расписание ручное.
 33. `serve`: локальный HTTP-сервер архива — отдаёт тот же браузер, что `render-ui`, вместе с превью-артефактами (Range) и записывает triage/заголовок/«зачем сохранил» прямо в human `ideas/` через `POST /api/note`.
 34. Реестр кандидатов: `registry-extract`/`registry-build`/`registry-queue`/`candidate-decide` превращают captures в per-project очередь разработок — заякоренные цитаты, трёхсостоянные вердикты, content-addressed append-only snapshots, human-решения с обязательным `approved_by` и browser-вид «Проекты» (`GET /api/registry`, `POST /api/candidate`). Без auto-accept и без межпроектного ранжирования.
+35. `item-note`: описание и теги каждого элемента (`summary`, `value`, `topics`, `kind`, `confidence`, `evidence`) в immutable `item-note/v1`; из них строятся секции карточки источника и generated-индекс `tags/`.
 
 ## Быстрый старт
 
@@ -445,6 +446,23 @@ sourcefolio refresh \
 Daemon/watcher нет: расписание ручное — запускайте команду вручную или из планировщика с новым capture-файлом.
 
 ## Реестр кандидатов
+
+### Описание элементов и теги
+
+`item-note` описывает каждый сохранённый элемент и проставляет теги — это основа базы знаний, из которой потом читают карточки, теговый индекс и маршрутизация:
+
+```bash
+sourcefolio item-note \
+  --collection нейронки \
+  --archive-dir data/archive \
+  --derived-dir data/derived \
+  --limit 50 \
+  --report data/reports/item-notes-001.json
+```
+
+На элемент пишется immutable запись `item-note/v1` в `data/derived/item-notes/<source_id>/<capture_id>__<hash>.json`: `summary` (о чём элемент, на языке исходного текста), `value` (что конкретно можно взять), `topics` (1–8 тегов вида `llm-orchestration`), `kind` (`tool`/`library`/`technique`/`design-pattern`/`model`/`dataset`/`idea`/`news`/`entertainment`), `confidence` и `evidence` — дословная цитата из исходного текста. Вход модели: подпись, автор, комментарии и уже сохранённый OCR-текст; визуал и звук не читаются. Ответы кэшируются в `data/derived/item-notes/`, повторный прогон пропускает неизменённые элементы, `--refresh` перезапрашивает, `--dry-run` печатает первые промпты в stderr и ничего не пишет. Ошибки не маскируются: ответ без JSON, без `summary` или с неизвестным `kind` делает элемент `failed`, запись и кэш не создаются, команда завершается с exit code 1; цитата, которой нет в исходном тексте, отбрасывается с limitation `evidence quote not found in source text`.
+
+`project-obsidian` подхватывает заметки: в карточке источника появляются секции `Summary`/`Value`/`Topics` и свойства `item_kind`/`item_confidence`/`item_topics`, а в `<vault>/_generated/sourcefolio/tags/` — `index.md` со счётчиками тегов и страница на каждый тег со ссылками на карточки. Это machine-inference, не `creator_claim`.
 
 Реестр превращает сохранённые captures в per-project очередь разработок, которые можно пустить в дело. Единица учёта — кандидат (инструмент, библиотека, репозиторий, техника, паттерн, модель, датасет, тема), а не видео. Полный контракт и калибровка — в [docs/REGISTRY.md](docs/REGISTRY.md). `registry-extract` и `registry-build` требуют файл `--projects`; свежий клон начинает с шаблона `examples/projects.json` — скопируйте его в `data/projects.json` и заполните своими проектами, иначе команда упадёт с `projects file not found`.
 

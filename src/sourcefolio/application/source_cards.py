@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import JsonValue
 
 from sourcefolio.application.extraction_ports import ExtractionRepository
+from sourcefolio.application.item_note import ItemNoteStore
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.markdown import (
     escape,
@@ -67,11 +68,13 @@ class SourceCardProjection:
         artifacts: ArtifactLocator,
         store: ProjectionStore,
         extractions: ExtractionRepository | None = None,
+        notes: ItemNoteStore | None = None,
     ) -> None:
         self._packets = packets
         self._artifacts = artifacts
         self._store = store
         self._extractions = extractions
+        self._notes = notes
 
     def rebuild(self) -> int:
         latest = latest_capture_per_source(self._packets.iter_packets())
@@ -86,6 +89,7 @@ class SourceCardProjection:
             if self._extractions is not None
             else ()
         )
+        note = self._notes.for_capture(packet.capture_id) if self._notes is not None else None
         collections = [collection.name for collection in packet.collections]
         saved = saved_index(packet)
         author = saved_str(saved, "author")
@@ -117,9 +121,13 @@ class SourceCardProjection:
                     {record.request.kind.value for record in records}
                 ),
                 "has_derived_text": any(bool(record.text.strip()) for record in records),
+                "item_kind": note.kind if note is not None else None,
+                "item_confidence": note.confidence if note is not None else None,
+                "item_topics": list(note.topics) if note is not None else None,
+                "item_evidence": (note.evidence or None) if note is not None else None,
             },
             schema_version="source-card/v1",
-            generator_version="2",
+            generator_version="3",
         )
         lines = [
             "---",
@@ -156,6 +164,24 @@ class SourceCardProjection:
         lines.append("")
         if description is not None:
             lines.extend(["## Description", "", escape(description), ""])
+        if note is not None:
+            lines.extend(["## Summary", "", escape(note.summary), ""])
+            if note.value:
+                lines.extend(["## Value", "", escape(note.value), ""])
+            if note.evidence:
+                lines.extend([f"> {escape(note.evidence)}", ""])
+            if note.topics:
+                topics = ", ".join(f"`{topic}`" for topic in note.topics)
+                lines.extend(["## Topics", "", topics, ""])
+            lines.extend(
+                [
+                    f"- Note kind: **{note.kind}** · confidence: **{note.confidence}**",
+                    f"- Note model: `{escape(note.model)}`",
+                    "",
+                ]
+            )
+            if note.limitations:
+                lines.extend([f"- Note limitations: {escape('; '.join(note.limitations))}", ""])
         if comments:
             lines.extend(
                 [

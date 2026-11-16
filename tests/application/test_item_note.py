@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+
+from pydantic import JsonValue
+
+from sourcefolio.adapters.filesystem import (
+    FileSystemArtifactStore,
+    FileSystemSourcePacketRepository,
+)
+from sourcefolio.application.archive_capture import ArchiveCapture
+from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
+from sourcefolio.application.item_note import (
+    ItemNote,
+    ItemNoteQuery,
+    ItemNoteRunner,
+    build_item_prompt,
+)
+from sourcefolio.domain.common import ActorKind, Provenance
+from sourcefolio.domain.source import (
+    ArtifactRole,
+    CaptureId,
+    CollectionMembership,
+    SourceIdentity,
+    SourceKind,
+)
+
+NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
+
+GOOD = {
+    "summary": "Видео про харнесс агентов на компьютере.",
+    "value": "Показан MCP-сервер для оркестрации агентов.",
+    "topics": ["mcp", "agents", "#Agents", "mcp", "bad topic", "llm"],
+    "kind": "tool",
+    "confidence": "high",
+    "evidence": "MCP-сервер",
+}
+
+
+class FakeChatClient:
+    def __init__(self, payload: dict[str, object] | None = None, *, raw: str | None = None) -> None:
+        self.payload = payload if payload is not None else GOOD
+        self.raw = raw
+        self.calls: list[tuple[str, str]] = []
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        self.calls.append((system_prompt, user_prompt))
+        if self.raw is not None:
+            return self.raw
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+class FakeCache:
+    def __init__(self) -> None:
+        self.entries: dict[str, Mapping[str, JsonValue]] = {}
+
+    def load(self, key: str) -> Mapping[str, JsonValue] | None:
+        return self.entries.get(key)
+
+    def save(self, key: str, payload: Mapping[str, JsonValue]) -> None:
+        self.entries[key] = payload
+
+
+class FakeNoteStore:
+    def __init__(self) -> None:
+        self.saved: list[ItemNote] = []
+
+    def save(self, note: ItemNote) -> None:
+        self.saved.append(note)
+
+    def for_capture(self, capture_id: CaptureId) -> ItemNote | None:
+        for note in reversed(self.saved):
+            if note.capture_id == capture_id:
+                return note
+        return None
+
+    def iter_all(self) -> tuple[ItemNote, ...]:
+        return tuple(self.saved)
+
+
+def add_packet(
+    root: Path,
+    external_id: str,
+    *,
+    collection: str = "нейронки",
+    desc: str = "MCP-сервер для агентов",
+) -> str:
+    packet = (
+        ArchiveCapture(
+            artifacts=FileSystemArtifactStore(root),
+            packets=FileSystemSourcePacketRepository(root),
+        )
+        .handle(
+            ArchiveCaptureCommand(
+                source=SourceIdentity(
+                    platform="tiktok",
+                    kind=SourceKind.VIDEO,
+                    external_id=external_id,
+                    canonical_url=f"https://www.tiktok.com/@x/video/{external_id}",
+                ),
+                captured_at=NOW,
+                collector=Provenance(actor_kind=ActorKind.TOOL, actor_id="test", method="test"),
+                collections=(CollectionMembership(name=collection),),
+                artifacts=(
+                    ArtifactPayload(
+                        role=ArtifactRole.CAPTION_TEXT,
+                        media_type="text/plain",
+                        stream=BytesIO(b"caption"),
+                    ),
+                ),
+                metadata={
+                    "saved_index": {
+                        "type": "video",
+                        "author": "author",
+                        "desc": desc,
+                        "comments": [],
+                    }
+                },
+            )
+        )
+        .packet
+    )
+    return packet.capture_id
+
+
+def runner(
+    root: Path,
+    client: FakeChatClient,
+    *,
+    cache: FakeCache | None = None,
+    notes: FakeNoteStore | None = None,
+) -> tuple[ItemNoteRunner, FakeCache, FakeNoteStore]:
+    cache = cache or FakeCache()
+    notes = notes or FakeNoteStore()
+    return (
+        ItemNoteRunner(
+            packets=FileSystemSourcePacketRepository(root),
+            client=client,
+            cache=cache,
+            notes=notes,
+            model="test-model",
+            clock=lambda: NOW,
+        ),
+        cache,
+        notes,
+    )
+
+
+def test_item_note_describes_and_tags_item(tmp_path: Path) -> None:
+    capture_id = add_packet(tmp_path, "one", desc="MCP-сервер для агентов")
+    client = FakeChatClient()
+    item_runner, cache, notes = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.items_scanned == 1
+    assert report.processed == 1
+    assert report.failed == 0
+    assert len(cache.entries) == 1
+    note = notes.saved[0]
+    assert note.capture_id == capture_id
+    assert note.summary.startswith("Видео про харнесс")
+    assert note.topics == ("mcp", "agents", "llm")
+    assert note.kind == "tool"
+    assert note.confidence == "high"
+    assert note.evidence == "MCP-сервер"
+    assert note.limitations == ()
+    assert "MCP-сервер для агентов" in client.calls[0][1]
+
+
+def test_item_note_reuses_cache(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    client = FakeChatClient()
+    item_runner, cache, notes = runner(tmp_path, client)
+
+    first = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+    second = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert first.processed == 1
+    assert second.skipped_cached == 1
+    assert second.processed == 0
+    assert len(client.calls) == 1
+    assert len(cache.entries) == 1
+    assert len(notes.saved) == 2
+
+
+def test_item_note_refresh_bypasses_cache(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    client = FakeChatClient()
+    item_runner, _, _ = runner(tmp_path, client)
+
+    item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",), refresh=True))
+
+    assert report.processed == 1
+    assert len(client.calls) == 2
+
+
+def test_item_note_fails_honestly_without_json(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    item_runner, cache, notes = runner(tmp_path, FakeChatClient(raw="no json here"))
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.failed == 1
+    assert report.processed == 0
+    assert cache.entries == {}
+    assert notes.saved == []
+    assert report.results[0].error is not None
+
+
+def test_item_note_rejects_unknown_kind(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    payload = dict(GOOD)
+    payload["kind"] = "banana"
+    item_runner, _, notes = runner(tmp_path, FakeChatClient(payload))
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.failed == 1
+    assert notes.saved == []
+    assert "kind" in (report.results[0].error or "")
+
+
+def test_item_note_rejects_missing_summary(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    payload = dict(GOOD)
+    payload["summary"] = "   "
+    item_runner, _, notes = runner(tmp_path, FakeChatClient(payload))
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.failed == 1
+    assert notes.saved == []
+
+
+def test_item_note_drops_evidence_missing_from_source(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one", desc="совсем другой текст")
+    payload = dict(GOOD)
+    payload["evidence"] = "этой цитаты нет в источнике"
+    item_runner, _, notes = runner(tmp_path, FakeChatClient(payload))
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.processed == 1
+    note = notes.saved[0]
+    assert note.evidence == ""
+    assert note.limitations == ("evidence quote not found in source text",)
+
+
+def test_item_note_dry_run_writes_nothing(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    client = FakeChatClient()
+    item_runner, cache, notes = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",), dry_run=True))
+
+    assert report.dry_run is True
+    assert report.items_scanned == 1
+    assert len(report.previews) == 1
+    assert client.calls == []
+    assert cache.entries == {}
+    assert notes.saved == []
+
+
+def test_item_note_filters_by_collection(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one", collection="нейронки")
+    add_packet(tmp_path, "two", collection="фильмы")
+    item_runner, _, notes = runner(tmp_path, FakeChatClient())
+
+    report = item_runner.run(ItemNoteQuery(collections=("Нейронки",)))
+
+    assert report.items_scanned == 1
+    assert len(notes.saved) == 1
+
+
+def test_item_note_respects_limit(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    add_packet(tmp_path, "two")
+    item_runner, _, notes = runner(tmp_path, FakeChatClient())
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",), limit=1))
+
+    assert report.items_scanned == 1
+    assert len(notes.saved) == 1
+
+
+def test_item_note_counts_low_confidence(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    payload = dict(GOOD)
+    payload["confidence"] = "low"
+    payload["topics"] = ["promo"]
+    item_runner, _, _ = runner(tmp_path, FakeChatClient(payload))
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.low_confidence == 1
+
+
+def test_build_item_prompt_includes_ocr_text(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one", desc="описание")
+    packet = next(FileSystemSourcePacketRepository(tmp_path).iter_packets())
+
+    prompt = build_item_prompt(packet, "OCR строка")
+
+    assert "Description: описание" in prompt
+    assert "OCR text:" in prompt
+    assert "OCR строка" in prompt

@@ -1,0 +1,459 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal, Protocol
+
+from pydantic import JsonValue
+
+from sourcefolio.application.extraction_ports import ExtractionRepository
+from sourcefolio.application.latest_captures import latest_capture_per_source
+from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
+from sourcefolio.application.llm_text import extract_json_object
+from sourcefolio.application.ports import SourcePacketRepository
+from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
+from sourcefolio.domain.source import CaptureId, SourceId, SourcePacket
+
+SYSTEM_PROMPT = (
+    "You describe one saved TikTok item for a personal knowledge base. "
+    "Return ONLY one JSON object, no prose and no code fences, with this exact shape: "
+    '{"summary": string, "value": string, "topics": [string], "kind": string, '
+    '"confidence": "high"|"medium"|"low", "evidence": string}. '
+    "summary is one or two sentences in the language of the item: what the item is about. "
+    "value is what a developer could concretely take from it, or an empty string when "
+    "the item carries no transferable content. "
+    "topics are 1 to 8 lowercase kebab-case tags (a-z, 0-9, dash), no spaces and no '#'. "
+    "kind is one of: tool, library, technique, design-pattern, model, dataset, idea, news, "
+    "entertainment. "
+    "confidence is high when the provided text states the subject explicitly, medium when it "
+    "is strongly implied, low when the text is mostly hashtags or promotion. "
+    "evidence is a short verbatim quote copied from the provided text that supports the "
+    "summary, or an empty string when the text has no usable quote. "
+    "Never invent tools, numbers or claims that are absent from the provided text."
+)
+
+GENERATOR_VERSION = "1"
+_MAX_COMMENTS = 10
+_MAX_TOPICS = 8
+_MAX_SUMMARY_CHARS = 500
+_MAX_VALUE_CHARS = 500
+_MAX_EVIDENCE_CHARS = 300
+_MAX_ATTEMPTS = 3
+_DRY_RUN_PREVIEWS = 2
+_TOPIC_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+ItemKind = Literal[
+    "tool",
+    "library",
+    "technique",
+    "design-pattern",
+    "model",
+    "dataset",
+    "idea",
+    "news",
+    "entertainment",
+]
+ItemConfidence = Literal["high", "medium", "low"]
+
+_KINDS: dict[str, ItemKind] = {
+    "tool": "tool",
+    "library": "library",
+    "technique": "technique",
+    "design-pattern": "design-pattern",
+    "model": "model",
+    "dataset": "dataset",
+    "idea": "idea",
+    "news": "news",
+    "entertainment": "entertainment",
+}
+_CONFIDENCE: dict[str, ItemConfidence] = {
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+}
+
+
+def _as_text(value: object, limit: int) -> str:
+    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
+def _as_topics(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    topics: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        candidate = item.strip().lower().lstrip("#")
+        if not _TOPIC_PATTERN.fullmatch(candidate) or candidate in topics:
+            continue
+        topics.append(candidate)
+        if len(topics) == _MAX_TOPICS:
+            break
+    return tuple(topics)
+
+
+@dataclass(frozen=True)
+class ItemNote:
+    source_id: SourceId
+    capture_id: CaptureId
+    model: str
+    prompt_fingerprint: str
+    created_at: datetime
+    summary: str
+    value: str
+    topics: tuple[str, ...]
+    kind: ItemKind
+    confidence: ItemConfidence
+    evidence: str = ""
+    limitations: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict[str, JsonValue]:
+        return {
+            "schema_version": "item-note/v1",
+            "source_id": self.source_id,
+            "capture_id": self.capture_id,
+            "model": self.model,
+            "prompt_fingerprint": self.prompt_fingerprint,
+            "created_at": self.created_at.isoformat(),
+            "summary": self.summary,
+            "value": self.value,
+            "topics": list(self.topics),
+            "kind": self.kind,
+            "confidence": self.confidence,
+            "evidence": self.evidence,
+            "limitations": list(self.limitations),
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, JsonValue]) -> ItemNote:
+        created_at = payload.get("created_at")
+        if not isinstance(created_at, str):
+            raise ValueError("item note has no created_at")
+        return cls(
+            source_id=str(payload["source_id"]),
+            capture_id=str(payload["capture_id"]),
+            model=str(payload["model"]),
+            prompt_fingerprint=str(payload["prompt_fingerprint"]),
+            created_at=datetime.fromisoformat(created_at),
+            summary=_as_text(payload.get("summary"), _MAX_SUMMARY_CHARS),
+            value=_as_text(payload.get("value"), _MAX_VALUE_CHARS),
+            topics=_as_topics(payload.get("topics")),
+            kind=_parse_kind(payload.get("kind")),
+            confidence=_parse_confidence(payload.get("confidence")),
+            evidence=_as_text(payload.get("evidence"), _MAX_EVIDENCE_CHARS),
+            limitations=_as_limitations(payload.get("limitations")),
+        )
+
+    @classmethod
+    def from_text(
+        cls,
+        text: str,
+        *,
+        source_id: SourceId,
+        capture_id: CaptureId,
+        model: str,
+        prompt_fingerprint: str,
+        evidence_material: str,
+        clock: Callable[[], datetime] | None = None,
+    ) -> ItemNote:
+        payload = extract_json_object(text)
+        summary = _as_text(payload.get("summary"), _MAX_SUMMARY_CHARS)
+        if not summary:
+            raise ValueError("item note has no summary")
+        limitations: list[str] = []
+        evidence = _as_text(payload.get("evidence"), _MAX_EVIDENCE_CHARS)
+        if evidence and " ".join(evidence_material.split()).find(" ".join(evidence.split())) == -1:
+            limitations.append("evidence quote not found in source text")
+            evidence = ""
+        return cls(
+            source_id=source_id,
+            capture_id=capture_id,
+            model=model,
+            prompt_fingerprint=prompt_fingerprint,
+            created_at=(clock or (lambda: datetime.now(UTC)))(),
+            summary=summary,
+            value=_as_text(payload.get("value"), _MAX_VALUE_CHARS),
+            topics=_as_topics(payload.get("topics")),
+            kind=_parse_kind(payload.get("kind")),
+            confidence=_parse_confidence(payload.get("confidence")),
+            evidence=evidence,
+            limitations=tuple(limitations),
+        )
+
+
+def _parse_kind(value: object) -> ItemKind:
+    if not isinstance(value, str):
+        raise ValueError("item note has no kind")
+    candidate = value.strip().lower()
+    kind = _KINDS.get(candidate)
+    if kind is None:
+        raise ValueError(f"unrecognised item kind: {candidate[:40]!r}")
+    return kind
+
+
+def _parse_confidence(value: object) -> ItemConfidence:
+    if not isinstance(value, str):
+        raise ValueError("item note has no confidence")
+    candidate = value.strip().lower()
+    confidence = _CONFIDENCE.get(candidate)
+    if confidence is None:
+        raise ValueError(f"unrecognised item confidence: {candidate[:40]!r}")
+    return confidence
+
+
+def _as_limitations(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str) and item.strip())
+
+
+class ItemNoteStore(Protocol):
+    def save(self, note: ItemNote) -> None: ...
+
+    def for_capture(self, capture_id: CaptureId) -> ItemNote | None: ...
+
+    def iter_all(self) -> tuple[ItemNote, ...]: ...
+
+
+@dataclass(frozen=True)
+class ItemNoteQuery:
+    collections: tuple[str, ...] = ()
+    limit: int | None = None
+    refresh: bool = False
+    dry_run: bool = False
+    max_ocr_kb: int = 20
+
+    def __post_init__(self) -> None:
+        if self.limit is not None and self.limit < 1:
+            raise ValueError("limit must be at least 1")
+        if self.max_ocr_kb < 1:
+            raise ValueError("max_ocr_kb must be at least 1")
+
+
+@dataclass(frozen=True)
+class ItemNoteItemResult:
+    source_id: SourceId
+    capture_id: CaptureId
+    status: Literal["processed", "skipped_cached", "failed"]
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ItemNoteReport:
+    collections: tuple[str, ...]
+    model: str
+    items_scanned: int
+    processed: int
+    skipped_cached: int
+    failed: int
+    low_confidence: int
+    dry_run: bool
+    previews: tuple[tuple[str, str], ...]
+    results: tuple[ItemNoteItemResult, ...]
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _ocr_text(
+    extractions: ExtractionRepository | None,
+    capture_id: CaptureId,
+    max_ocr_kb: int,
+) -> str:
+    if extractions is None:
+        return ""
+    parts: list[str] = []
+    for record in extractions.iter_for_capture(capture_id):
+        text = record.text.strip()
+        if text:
+            parts.append(text)
+    return _truncate_utf8("\n".join(parts), max_ocr_kb * 1024)
+
+
+def build_item_prompt(packet: SourcePacket, ocr_text: str) -> str:
+    saved = saved_index(packet)
+    lines = [
+        f"URL: {packet.source.canonical_url or 'unknown'}",
+        f"Type: {packet.source.kind.value}",
+        f"Author: {saved_str(saved, 'author') or 'unknown'}",
+    ]
+    title = packet.title or saved_str(saved, "desc")
+    if title:
+        lines.append(f"Title: {title}")
+    lines.append(f"Description: {saved_str(saved, 'desc') or ''}")
+    comments = saved_comments(saved)
+    if comments:
+        lines.append("Comments:")
+        for comment in comments[:_MAX_COMMENTS]:
+            text = saved_str(comment, "text")
+            if text:
+                lines.append(f"- {text}")
+    if ocr_text:
+        lines.append("OCR text:")
+        lines.append(ocr_text)
+    return "\n".join(lines)
+
+
+def item_cache_key(packet: SourcePacket, user_prompt: str, *, model: str) -> str:
+    material = f"{GENERATOR_VERSION}\x00{model}\x00{user_prompt}"
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+    return f"{packet.source_id}__{digest}"
+
+
+def prompt_fingerprint(system_prompt: str, user_prompt: str, *, model: str) -> str:
+    material = f"{GENERATOR_VERSION}\x00{model}\x00{system_prompt}\x00{user_prompt}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+class ItemNoteRunner:
+    NAMESPACE = "item-notes"
+    CACHE_NAMESPACE = "item-notes"
+
+    def __init__(
+        self,
+        *,
+        packets: SourcePacketRepository,
+        client: ChatClient,
+        cache: LlmCacheStore,
+        notes: ItemNoteStore,
+        model: str,
+        extractions: ExtractionRepository | None = None,
+        clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        retry_backoff_seconds: float = 0.5,
+        progress: Callable[[int, int, str], None] | None = None,
+    ) -> None:
+        self._packets = packets
+        self._client = client
+        self._cache = cache
+        self._notes = notes
+        self._model = model
+        self._extractions = extractions
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._sleep = sleep or time.sleep
+        self._retry_backoff = retry_backoff_seconds
+        self._progress = progress
+
+    def run(self, query: ItemNoteQuery) -> ItemNoteReport:
+        selected = self._select(query)
+        results: list[ItemNoteItemResult] = []
+        previews: list[tuple[str, str]] = []
+        low_confidence = 0
+        total = len(selected)
+        for position, packet in enumerate(selected, start=1):
+            ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
+            user_prompt = build_item_prompt(packet, ocr_text)
+            key = item_cache_key(packet, user_prompt, model=self._model)
+            fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
+            cached = None
+            if not query.refresh:
+                try:
+                    cached = self._cache.load(key)
+                except Exception:
+                    cached = None
+            if cached is not None:
+                try:
+                    note = ItemNote.from_payload(cached)
+                except (KeyError, ValueError):
+                    note = None
+                if note is not None:
+                    if not query.dry_run:
+                        self._notes.save(note)
+                    low_confidence += note.confidence == "low"
+                    results.append(self._result(packet, "skipped_cached"))
+                    self._emit(position, total, "skipped")
+                    continue
+            if query.dry_run:
+                if len(previews) < _DRY_RUN_PREVIEWS:
+                    previews.append((SYSTEM_PROMPT, user_prompt))
+                results.append(self._result(packet, "processed"))
+                self._emit(position, total, "processed")
+                continue
+            note_text, error = self._complete(user_prompt)
+            if note_text is None:
+                results.append(self._result(packet, "failed", error=error))
+                self._emit(position, total, "failed")
+                continue
+            try:
+                note = ItemNote.from_text(
+                    note_text,
+                    source_id=packet.source_id,
+                    capture_id=packet.capture_id,
+                    model=self._model,
+                    prompt_fingerprint=fingerprint,
+                    evidence_material=user_prompt,
+                    clock=self._clock,
+                )
+            except ValueError as exc:
+                results.append(self._result(packet, "failed", error=str(exc)))
+                self._emit(position, total, "failed")
+                continue
+            self._cache.save(key, note.to_payload())
+            self._notes.save(note)
+            low_confidence += note.confidence == "low"
+            results.append(self._result(packet, "processed"))
+            self._emit(position, total, "processed")
+        return ItemNoteReport(
+            collections=query.collections,
+            model=self._model,
+            items_scanned=len(selected),
+            processed=sum(item.status == "processed" for item in results),
+            skipped_cached=sum(item.status == "skipped_cached" for item in results),
+            failed=sum(item.status == "failed" for item in results),
+            low_confidence=low_confidence,
+            dry_run=query.dry_run,
+            previews=tuple(previews),
+            results=tuple(results),
+        )
+
+    def _complete(self, user_prompt: str) -> tuple[str | None, str | None]:
+        error: str | None = None
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                return self._client.complete(SYSTEM_PROMPT, user_prompt), None
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                if attempt + 1 < _MAX_ATTEMPTS:
+                    self._sleep(self._retry_backoff * (attempt + 1))
+        return None, error
+
+    def _select(self, query: ItemNoteQuery) -> list[SourcePacket]:
+        latest = latest_capture_per_source(self._packets.iter_packets())
+        collections = {name.casefold() for name in query.collections}
+        selected = [
+            packet
+            for packet in latest.values()
+            if not collections
+            or collections & {collection.name.casefold() for collection in packet.collections}
+        ]
+        selected.sort(key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id))
+        if query.limit is not None:
+            selected = selected[: query.limit]
+        return selected
+
+    def _emit(self, position: int, total: int, status: str) -> None:
+        if self._progress is not None:
+            self._progress(position, total, status)
+
+    @staticmethod
+    def _result(
+        packet: SourcePacket,
+        status: Literal["processed", "skipped_cached", "failed"],
+        *,
+        error: str | None = None,
+    ) -> ItemNoteItemResult:
+        return ItemNoteItemResult(
+            source_id=packet.source_id,
+            capture_id=packet.capture_id,
+            status=status,
+            error=error,
+        )
