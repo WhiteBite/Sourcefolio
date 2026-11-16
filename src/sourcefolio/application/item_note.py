@@ -18,13 +18,15 @@ from sourcefolio.application.llm_text import extract_json_object
 from sourcefolio.application.ports import SourcePacketRepository
 from sourcefolio.application.registry_rank import rank_captures
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
-from sourcefolio.domain.source import CaptureId, SourceId, SourcePacket
+from sourcefolio.domain.extraction import LocatorKind
+from sourcefolio.domain.source import ArtifactRole, CaptureId, SourceId, SourcePacket
 
 SYSTEM_PROMPT = (
     "You describe one saved TikTok item for a personal knowledge base. "
     "Return ONLY one JSON object, no prose and no code fences, with this exact shape: "
     '{"summary": string, "value": string, "topics": [string], "kind": string, '
-    '"confidence": "high"|"medium"|"low", "evidence": string}. '
+    '"confidence": "high"|"medium"|"low", "evidence": string, '
+    '"entities": [string], "mechanics": [string], "facts": [string]}. '
     "summary is one or two sentences in the language of the item: what the item is about. "
     "value is what a developer could concretely take from it, or an empty string when "
     "the item carries no transferable content. "
@@ -38,15 +40,27 @@ SYSTEM_PROMPT = (
     "is strongly implied, low when the text is mostly hashtags or promotion. "
     "evidence is a short verbatim quote copied from the provided text that supports the "
     "summary, or an empty string when the text has no usable quote. "
+    "entities lists the concrete named things stated in the text: tools, libraries, models, "
+    "repositories, products, services, commands. Copy names verbatim. "
+    "mechanics lists how the thing works or what the approach is, one short sentence each. "
+    "facts lists concrete numbers, limits, platforms or measurements stated in the text. "
+    "Prefer text from OCR and transcripts over the caption; the OCR lines come from the "
+    "screen, so commands and product names are often there. "
+    "Never claim that the video lacks details. Judge only the provided text, and when it is "
+    "thin say what the provided text is missing instead of what the video contains. "
     "Never invent tools, numbers or claims that are absent from the provided text."
 )
 
-GENERATOR_VERSION = "2"
+GENERATOR_VERSION = "3"
 _MAX_COMMENTS = 10
 _MAX_TOPICS = 6
 _MAX_SUMMARY_CHARS = 500
 _MAX_VALUE_CHARS = 500
 _MAX_EVIDENCE_CHARS = 300
+_MAX_ENTITIES = 10
+_MAX_MECHANICS = 8
+_MAX_FACTS = 8
+_MAX_LIST_CHARS = 240
 _MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _TOPIC_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -148,6 +162,10 @@ class ItemNote:
     confidence: ItemConfidence
     evidence: str = ""
     limitations: tuple[str, ...] = ()
+    entities: tuple[str, ...] = ()
+    mechanics: tuple[str, ...] = ()
+    facts: tuple[str, ...] = ()
+    needs_media: bool = False
 
     def to_payload(self) -> dict[str, JsonValue]:
         return {
@@ -164,6 +182,10 @@ class ItemNote:
             "confidence": self.confidence,
             "evidence": self.evidence,
             "limitations": list(self.limitations),
+            "entities": list(self.entities),
+            "mechanics": list(self.mechanics),
+            "facts": list(self.facts),
+            "needs_media": self.needs_media,
         }
 
     @classmethod
@@ -184,6 +206,10 @@ class ItemNote:
             confidence=_parse_confidence(payload.get("confidence")),
             evidence=_as_text(payload.get("evidence"), _MAX_EVIDENCE_CHARS),
             limitations=_as_limitations(payload.get("limitations")),
+            entities=_as_list(payload.get("entities"), _MAX_ENTITIES),
+            mechanics=_as_list(payload.get("mechanics"), _MAX_MECHANICS),
+            facts=_as_list(payload.get("facts"), _MAX_FACTS),
+            needs_media=bool(payload.get("needs_media")),
         )
 
     @classmethod
@@ -197,12 +223,14 @@ class ItemNote:
         prompt_fingerprint: str,
         evidence_material: str,
         clock: Callable[[], datetime] | None = None,
+        needs_media: bool = False,
+        extra_limitations: tuple[str, ...] = (),
     ) -> ItemNote:
         payload = extract_json_object(text)
         summary = _as_text(payload.get("summary"), _MAX_SUMMARY_CHARS)
         if not summary:
             raise ValueError("item note has no summary")
-        limitations: list[str] = []
+        limitations: list[str] = list(extra_limitations)
         evidence = _as_text(payload.get("evidence"), _MAX_EVIDENCE_CHARS)
         if evidence and " ".join(evidence_material.split()).find(" ".join(evidence.split())) == -1:
             limitations.append("evidence quote not found in source text")
@@ -220,6 +248,10 @@ class ItemNote:
             confidence=_parse_confidence(payload.get("confidence")),
             evidence=evidence,
             limitations=tuple(limitations),
+            entities=_as_list(payload.get("entities"), _MAX_ENTITIES),
+            mechanics=_as_list(payload.get("mechanics"), _MAX_MECHANICS),
+            facts=_as_list(payload.get("facts"), _MAX_FACTS),
+            needs_media=needs_media,
         )
 
 
@@ -243,6 +275,19 @@ def _parse_confidence(value: object) -> ItemConfidence:
     return confidence
 
 
+def _as_list(value: object, limit: int) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    items: list[str] = []
+    for item in value:
+        text = " ".join(item.split())[:_MAX_LIST_CHARS] if isinstance(item, str) else ""
+        if text and text not in items:
+            items.append(text)
+        if len(items) == limit:
+            break
+    return tuple(items)
+
+
 def _as_limitations(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
@@ -260,6 +305,7 @@ class ItemNoteStore(Protocol):
 @dataclass(frozen=True)
 class ItemNoteQuery:
     collections: tuple[str, ...] = ()
+    source_ids: tuple[str, ...] = ()
     limit: int | None = None
     refresh: bool = False
     dry_run: bool = False
@@ -471,6 +517,7 @@ class ItemNoteRunner:
             self._emit(position, total, "failed")
             return _Processed(result=self._result(packet, "failed", error=error))
         try:
+            needs_media, extra_limitations = self._media_flags(packet)
             note = ItemNote.from_text(
                 note_text,
                 source_id=packet.source_id,
@@ -479,6 +526,8 @@ class ItemNoteRunner:
                 prompt_fingerprint=fingerprint,
                 evidence_material=user_prompt,
                 clock=self._clock,
+                needs_media=needs_media,
+                extra_limitations=extra_limitations,
             )
         except ValueError as exc:
             self._emit(position, total, "failed")
@@ -490,6 +539,22 @@ class ItemNoteRunner:
             result=self._result(packet, "processed"),
             low_confidence=int(note.confidence == "low"),
         )
+
+    def _media_flags(self, packet: SourcePacket) -> tuple[bool, tuple[str, ...]]:
+        has_video = any(
+            artifact.role == ArtifactRole.ORIGINAL_VIDEO for artifact in packet.artifacts
+        )
+        if not has_video:
+            return True, ("metadata only: video and audio were not transcribed",)
+        if self._extractions is None:
+            return True, ("media present but not transcribed",)
+        has_timed_text = any(
+            record.request.locator.kind == LocatorKind.TIMESTAMP
+            for record in self._extractions.iter_for_capture(packet.capture_id)
+        )
+        if not has_timed_text:
+            return True, ("media present but not transcribed",)
+        return False, ()
 
     def _complete(self, user_prompt: str) -> tuple[str | None, str | None]:
         error: str | None = None
@@ -511,10 +576,12 @@ class ItemNoteRunner:
             max_ocr_kb=query.max_ocr_kb,
         )
         order = {score.capture_id: position for position, score in enumerate(ranked)}
+        wanted = set(query.source_ids)
         selected = [
             packet
             for packet in latest.values()
             if packet.capture_id in order
+            and (not wanted or packet.source_id in wanted)
             and (
                 not collections
                 or collections & {collection.name.casefold() for collection in packet.collections}

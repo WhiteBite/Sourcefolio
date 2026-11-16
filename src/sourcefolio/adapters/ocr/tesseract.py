@@ -126,12 +126,22 @@ class TesseractOcrAdapter:
         locator: EvidenceLocator,
     ) -> ExtractedText:
         self.prepare()
-        if artifact.role != ArtifactRole.ORIGINAL_IMAGE or locator.kind != LocatorKind.SLIDE:
-            raise ExtractionError("Tesseract OCR requires an original image and slide locator")
-        media_type = artifact.media_type.split(";", 1)[0].strip().lower()
-        suffix = _MEDIA_SUFFIXES.get(media_type)
-        if suffix is None:
-            raise ExtractionError("unsupported image media type for Tesseract OCR")
+        is_slide = (
+            artifact.role == ArtifactRole.ORIGINAL_IMAGE and locator.kind == LocatorKind.SLIDE
+        )
+        is_frame = (
+            artifact.role == ArtifactRole.ORIGINAL_VIDEO and locator.kind == LocatorKind.TIMESTAMP
+        )
+        if not (is_slide or is_frame):
+            raise ExtractionError("Tesseract OCR requires an image slide or a video frame")
+        if is_frame:
+            suffix = ".jpg"
+        else:
+            media_type = artifact.media_type.split(";", 1)[0].strip().lower()
+            image_suffix = _MEDIA_SUFFIXES.get(media_type)
+            if image_suffix is None:
+                raise ExtractionError("unsupported image media type for Tesseract OCR")
+            suffix = image_suffix
         if shutil.disk_usage(self._config.temp_root).free < self._config.min_free_bytes:
             raise ExtractionError("insufficient free disk space for OCR")
 

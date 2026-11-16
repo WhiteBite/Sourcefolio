@@ -361,6 +361,10 @@ class UiViewProjection:
             "item_kind": note.kind if note is not None else None,
             "item_confidence": note.confidence if note is not None else None,
             "note_evidence": note.evidence if note is not None else None,
+            "entities": list(note.entities) if note is not None else [],
+            "mechanics": list(note.mechanics) if note is not None else [],
+            "facts": list(note.facts) if note is not None else [],
+            "needs_media": note.needs_media if note is not None else False,
             "described": note is not None,
         }
 
@@ -1334,6 +1338,7 @@ main.wrap[hidden] { display: none; }
       body.appendChild(tags);
     }
     if (!item.described) { body.appendChild(el('span', 'nd-badge', 'не описано')); }
+    else if (item.needs_media) { body.appendChild(el('span', 'nd-badge', 'нужны медиа')); }
     if (ann.why_saved) { body.appendChild(el('p', 'why', ann.why_saved)); }
 
     card.appendChild(thumb);
@@ -1799,7 +1804,40 @@ main.wrap[hidden] { display: none; }
       topics.forEach(function (t) { tchips.appendChild(el('span', 'tag topic', t)); });
       tsec.appendChild(tchips);
       body.appendChild(tsec);
-    } else if (!item.described) {
+    }
+    if (item.entities && item.entities.length) {
+      var esec = el('section', 'dsec block');
+      esec.appendChild(el('h3', null, 'Сущности'));
+      var echips = el('div', 'dtags');
+      item.entities.forEach(function (name) {
+        echips.appendChild(el('span', 'tag', name));
+      });
+      esec.appendChild(echips);
+      body.appendChild(esec);
+    }
+    if (item.mechanics && item.mechanics.length) {
+      var msec = el('section', 'dsec block');
+      msec.appendChild(el('h3', null, 'Механика'));
+      var mul = el('ul', 'limitations');
+      item.mechanics.forEach(function (m) { mul.appendChild(el('li', null, m)); });
+      msec.appendChild(mul);
+      body.appendChild(msec);
+    }
+    if (item.facts && item.facts.length) {
+      var fsec = el('section', 'dsec block');
+      fsec.appendChild(el('h3', null, 'Факты'));
+      var ful = el('ul', 'limitations');
+      item.facts.forEach(function (f) { ful.appendChild(el('li', null, f)); });
+      fsec.appendChild(ful);
+      body.appendChild(fsec);
+    }
+    if (item.needs_media) {
+      var nm = el('section', 'dsec block');
+      nm.appendChild(el('h3', null, 'Данные'));
+      nm.appendChild(el('p', 'hint', 'Медиа не скачано: разбор построен только по текстам.'));
+      body.appendChild(nm);
+    }
+    if (!item.described) {
       var noNote = el('section', 'dsec block');
       noNote.appendChild(el('h3', null, 'Нет описания'));
       noNote.appendChild(el('p', 'hint', 'Запустите команду описания, затем обновите страницу:'));

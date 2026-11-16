@@ -36,6 +36,7 @@ from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
 from sourcefolio.adapters.github import GitHubRepoClient, GitHubRepoConfig
 from sourcefolio.adapters.llm import OpenAIChatClient, OpenAIChatConfig
+from sourcefolio.adapters.media import FfmpegFrameConfig, FfmpegFrameExtractor
 from sourcefolio.adapters.metadata_only import MetadataOnlyCaptureAdapter
 from sourcefolio.adapters.ocr.tesseract import TesseractConfig, TesseractOcrAdapter
 from sourcefolio.adapters.sqlite import SQLiteCaptureState
@@ -101,6 +102,7 @@ from sourcefolio.application.evidence_pack_integrity import (
     EvidencePackIntegrityReport,
     EvidencePackVerifier,
 )
+from sourcefolio.application.frames_ocr import FramesOcrQuery, FramesOcrRunner
 from sourcefolio.application.frontmatter import note_body
 from sourcefolio.application.item_note import ItemNoteQuery, ItemNoteRunner
 from sourcefolio.application.knowledge_graph import KnowledgeGraphProjection
@@ -690,6 +692,7 @@ def _fetch_covers(args: argparse.Namespace) -> int:
     archive_root = Path(args.archive_dir).resolve()
     packets = FileSystemSourcePacketRepository(archive_root)
     artifacts = FileSystemArtifactStore(archive_root)
+    full_media = bool(getattr(args, "full_media", False))
     videos = YtDlpTikTokAdapter(
         YtDlpConfig(
             executable=args.yt_dlp,
@@ -699,7 +702,7 @@ def _fetch_covers(args: argparse.Namespace) -> int:
             socket_timeout_seconds=args.socket_timeout,
             max_artifact_bytes=args.max_mb * 1024**2,
             min_free_bytes=args.min_free_mb * 1024**2,
-            covers_only=True,
+            covers_only=not full_media,
             impersonate=args.impersonate,
         )
     )
@@ -710,7 +713,7 @@ def _fetch_covers(args: argparse.Namespace) -> int:
             site_limit=args.site_limit,
             total_timeout_seconds=args.timeout,
             socket_timeout_seconds=args.socket_timeout,
-            max_slides=1,
+            max_slides=50 if full_media else 1,
             max_slide_bytes=args.max_mb * 1024**2,
             max_total_bytes=args.max_mb * 1024**2,
             min_free_bytes=args.min_free_mb * 1024**2,
@@ -738,6 +741,8 @@ def _fetch_covers(args: argparse.Namespace) -> int:
                 kinds=kinds,
                 limit=args.limit,
                 skip_existing=not args.include_existing,
+                full_media=full_media,
+                source_ids=tuple(args.source_id or ()),
             )
         )
     )
@@ -862,6 +867,67 @@ def _run_ocr(args: argparse.Namespace, query: OcrBacklogQuery) -> int:
         ).encode("utf-8")
         write_immutable_bytes(report_path, data)
         output["report_path"] = str(report_path)
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 1 if report.failed else 0
+
+
+def _frames_ocr(args: argparse.Namespace) -> int:
+    archive_root = Path(args.archive_dir).resolve()
+    derived_root = Path(args.derived_dir).resolve()
+    report = FramesOcrRunner(
+        packets=FileSystemSourcePacketRepository(archive_root),
+        artifacts=FileSystemArtifactStore(archive_root),
+        frames=FfmpegFrameExtractor(
+            FfmpegFrameConfig(
+                executable=args.ffmpeg,
+                temp_root=Path(args.frames_temp_dir).resolve(),
+                timeout_seconds=args.ffmpeg_timeout,
+                max_frame_bytes=args.frame_max_mb * 1024**2,
+                max_video_bytes=args.video_max_mb * 1024**2,
+            )
+        ),
+        ocr=TesseractOcrAdapter(
+            TesseractConfig(
+                executable=args.executable,
+                temp_root=Path(args.temp_dir).resolve(),
+                tessdata_dir=Path(args.tessdata_dir).resolve() if args.tessdata_dir else None,
+                language=args.language,
+                page_segmentation_mode=args.psm,
+                timeout_seconds=args.timeout,
+                max_input_bytes=args.max_input_mb * 1024**2,
+                max_output_bytes=args.max_output_kb * 1024,
+                min_free_bytes=args.min_free_mb * 1024**2,
+            )
+        ),
+        extractions=FileSystemExtractionRepository(derived_root),
+    ).run(
+        FramesOcrQuery(
+            collections=tuple(args.collection or ()),
+            source_ids=tuple(args.source_id or ()),
+            limit=args.limit,
+            interval_seconds=args.interval,
+            max_frames=args.max_frames,
+        )
+    )
+    output = {
+        "selected": report.selected,
+        "created": report.created,
+        "skipped": report.skipped,
+        "failed": report.failed,
+        "frames": report.frames,
+        "records": report.records,
+        "results": [
+            {
+                "source_id": item.source_id,
+                "capture_id": item.capture_id,
+                "status": item.status,
+                "frames": item.frames,
+                "records": item.records,
+                "error": item.error,
+            }
+            for item in report.results
+        ],
+    }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 1 if report.failed else 0
 
@@ -1322,6 +1388,7 @@ def _item_note(args: argparse.Namespace) -> int:
     ).run(
         ItemNoteQuery(
             collections=collections,
+            source_ids=tuple(args.source_id or ()),
             limit=args.limit,
             refresh=args.refresh,
             dry_run=args.dry_run,
@@ -2277,6 +2344,7 @@ def _build_parser() -> argparse.ArgumentParser:
     item_note.add_argument("--archive-dir", default="data/archive")
     item_note.add_argument("--derived-dir", default="data/derived")
     item_note.add_argument("--collection", action="append")
+    item_note.add_argument("--source-id", action="append")
     item_note.add_argument("--limit", type=int)
     item_note.add_argument("--max-ocr-kb", type=int, default=20)
     item_note.add_argument("--concurrency", type=int, default=4)
@@ -2423,7 +2491,61 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also backfill sources that already have an image artifact",
     )
+    fetch_covers.add_argument(
+        "--source-id",
+        action="append",
+        help="only this source id; repeat to restrict the set",
+    )
     fetch_covers.set_defaults(handler=_fetch_covers)
+
+    fetch_media = subcommands.add_parser(
+        "fetch-media",
+        help="download full media (video, audio, slides) for archived sources",
+    )
+    fetch_media.add_argument("--archive-dir", default="data/archive")
+    fetch_media.add_argument(
+        "--collection",
+        action="append",
+        default=[],
+        help="only sources in this collection; repeat for several collections",
+    )
+    fetch_media.add_argument(
+        "--kind",
+        action="append",
+        choices=tuple(item.value for item in (SourceKind.VIDEO, SourceKind.SLIDESHOW)),
+        help="source kind to download; repeat to restrict the set",
+    )
+    fetch_media.add_argument("--source-id", action="append")
+    fetch_media.add_argument("--limit", type=int, help="process at most N sources")
+    fetch_media.add_argument("--concurrency", type=int, default=2)
+    fetch_media.add_argument("--site-limit", type=int, default=2)
+    fetch_media.add_argument("--temp-dir", default="data/tmp/media")
+    fetch_media.add_argument("--yt-dlp", default="yt-dlp")
+    fetch_media.add_argument("--gallery-dl", default="gallery-dl")
+    fetch_media.add_argument("--impersonate", default="chrome")
+    fetch_media.add_argument("--timeout", type=float, default=600)
+    fetch_media.add_argument("--socket-timeout", type=int, default=30)
+    fetch_media.add_argument("--max-mb", type=int, default=300)
+    fetch_media.add_argument("--min-free-mb", type=int, default=1024)
+    fetch_media.add_argument("--dry-run", action="store_true")
+    fetch_media.set_defaults(handler=_fetch_covers, full_media=True, include_existing=False)
+
+    frames_ocr = subcommands.add_parser(
+        "frames-ocr",
+        help="OCR sampled video frames into timestamped derived text",
+    )
+    frames_ocr.add_argument("--collection", action="append")
+    frames_ocr.add_argument("--source-id", action="append")
+    frames_ocr.add_argument("--limit", type=int)
+    frames_ocr.add_argument("--interval", type=float, default=5.0)
+    frames_ocr.add_argument("--max-frames", type=int, default=12)
+    frames_ocr.add_argument("--ffmpeg", default="ffmpeg")
+    frames_ocr.add_argument("--frames-temp-dir", default="data/tmp/frames")
+    frames_ocr.add_argument("--ffmpeg-timeout", type=float, default=180)
+    frames_ocr.add_argument("--frame-max-mb", type=int, default=8)
+    frames_ocr.add_argument("--video-max-mb", type=int, default=512)
+    _add_ocr_arguments(frames_ocr)
+    frames_ocr.set_defaults(handler=_frames_ocr)
 
     ocr = subcommands.add_parser(
         "ocr-capture",

@@ -144,4 +144,4 @@ def test_fetch_covers_cli_reports_failure(tmp_path: Path, capsys, monkeypatch) -
     assert main(arguments(tmp_path)) == 1
     output = json.loads(capsys.readouterr().out)
     assert output["failed"] == 1
-    assert output["results"][0]["reason"] == "adapter returned no image artifact"
+    assert output["results"][0]["reason"] == "adapter returned no media artifact"

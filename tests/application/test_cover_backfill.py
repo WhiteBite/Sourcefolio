@@ -242,7 +242,7 @@ def test_cover_backfill_fails_when_adapter_returns_no_image(tmp_path: Path) -> N
     report = asyncio.run(runner(tmp_path, videos).run(CoverBackfillQuery()))
 
     assert report.failed == 1
-    assert report.results[0].reason == "adapter returned no image artifact"
+    assert report.results[0].reason == "adapter returned no media artifact"
     assert backfilled_packets(tmp_path) == []
 
 

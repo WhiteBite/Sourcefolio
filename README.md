@@ -113,6 +113,30 @@ sourcefolio tiktok-download /path/to/user_data.json \
   --limit 10
 ```
 
+Докачать само видео для уже архивированных источников (по canonical_url, без export-файла):
+
+```bash
+sourcefolio fetch-media \
+  --collection нейронки \
+  --source-id src_<id> \
+  --max-mb 300
+```
+
+`fetch-media` пишет новый capture с `original_video` (+ обложка и yt-dlp метаданные), снимает ложную limitation `media capture was not requested`, дубликаты обложек не плодит и идемпотентен по содержимому. `--source-id` повторяется, `--kind` ограничивает типы.
+
+Прочитать текст с экрана видео (ffmpeg + Tesseract, без новых зависимостей):
+
+```bash
+sourcefolio frames-ocr \
+  --source-id src_<id> \
+  --interval 4 \
+  --max-frames 12 \
+  --executable "C:\Program Files\Tesseract-OCR\tesseract.exe" \
+  --tessdata-dir data/tessdata
+```
+
+`frames-ocr` выбирает кадры через ffmpeg (один на `--interval` секунд, максимум `--max-frames`), прогоняет каждый через Tesseract и пишет derived-записи с типизированным TIMESTAMP-локатором `(start_seconds, end_seconds)` — в `data/derived/extractions/`, raw capture не мутируется. Повтор идемпотентен по request id; ошибки отдельных кадров не роняют прогон. `item-note` подхватывает этот текст автоматически: в живом тесте кадры дали `agent-desktop`, `npm i -g agent-desktop`, `Acts on refs, not pixels`, `snapshot --app Maps -i`, `--agent-id a1 click "Zoom In"`.
+
 `--limit 10` подходит для первого пилота. `tiktok-download` по-прежнему не объявляет slideshow решённым. Вместе с видео архивируется обложка поста (`--write-thumbnail`): она сохраняется как `original_image` и даёт превью в `render-ui`. Для слайдшоу используется отдельная operation:
 
 ```bash

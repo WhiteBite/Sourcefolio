@@ -169,7 +169,8 @@ def test_item_note_describes_and_tags_item(tmp_path: Path) -> None:
     assert note.kind == "tool"
     assert note.confidence == "high"
     assert note.evidence == "MCP-сервер"
-    assert note.limitations == ()
+    assert note.needs_media is True
+    assert note.limitations == ("metadata only: video and audio were not transcribed",)
     assert "MCP-сервер для агентов" in client.calls[0][1]
 
 
@@ -250,7 +251,7 @@ def test_item_note_drops_evidence_missing_from_source(tmp_path: Path) -> None:
     assert report.processed == 1
     note = notes.saved[0]
     assert note.evidence == ""
-    assert note.limitations == ("evidence quote not found in source text",)
+    assert "evidence quote not found in source text" in note.limitations
 
 
 def test_item_note_dry_run_writes_nothing(tmp_path: Path) -> None:
@@ -362,6 +363,27 @@ def test_item_note_retries_transient_failures(tmp_path: Path) -> None:
 def test_item_note_query_rejects_zero_concurrency() -> None:
     with pytest.raises(ValueError, match="concurrency"):
         ItemNoteQuery(concurrency=0)
+
+
+def test_item_note_parses_structured_lists() -> None:
+    payload = dict(GOOD)
+    payload["entities"] = ["agent-desktop", "Claude Code", 42, "agent-desktop"]
+    payload["mechanics"] = ["reads the accessibility tree", ""]
+    payload["facts"] = ["273 tokens instead of 4000"]
+
+    note = ItemNote.from_text(
+        json.dumps(payload, ensure_ascii=False),
+        source_id="src_one",
+        capture_id="cap_one",
+        model="test-model",
+        prompt_fingerprint="fp",
+        evidence_material="agent-desktop 273 tokens instead of 4000",
+        clock=lambda: NOW,
+    )
+
+    assert note.entities == ("agent-desktop", "Claude Code")
+    assert note.mechanics == ("reads the accessibility tree",)
+    assert note.facts == ("273 tokens instead of 4000",)
 
 
 def test_item_note_counts_low_confidence(tmp_path: Path) -> None:
