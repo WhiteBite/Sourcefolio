@@ -885,6 +885,8 @@ def _transcribe(args: argparse.Namespace) -> int:
                 device=args.device,
                 compute_type=args.compute_type,
                 language=args.language,
+                cpu_threads=args.cpu_threads,
+                num_workers=args.num_workers,
                 temp_root=Path(args.temp_dir).resolve(),
                 max_media_bytes=args.max_mb * 1024**2,
             )
@@ -956,6 +958,7 @@ def _frames_ocr(args: argparse.Namespace) -> int:
             limit=args.limit,
             interval_seconds=args.interval,
             max_frames=args.max_frames,
+            concurrency=args.concurrency,
         )
     )
     output = {
@@ -2615,8 +2618,10 @@ def _build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--source-id", action="append")
     transcribe.add_argument("--limit", type=int)
     transcribe.add_argument("--model", default="small")
-    transcribe.add_argument("--device", default="cpu")
-    transcribe.add_argument("--compute-type", default="int8")
+    transcribe.add_argument("--device", default="auto")
+    transcribe.add_argument("--compute-type", default="auto")
+    transcribe.add_argument("--cpu-threads", type=int, default=0)
+    transcribe.add_argument("--num-workers", type=int, default=1)
     transcribe.add_argument("--language")
     transcribe.add_argument("--temp-dir", default="data/tmp/asr")
     transcribe.add_argument("--max-mb", type=int, default=512)

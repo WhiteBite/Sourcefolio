@@ -9,6 +9,8 @@ class WhisperModel:
         *,
         device: str = ...,
         compute_type: str = ...,
+        cpu_threads: int = ...,
+        num_workers: int = ...,
     ) -> None: ...
     def transcribe(
         self,

@@ -192,3 +192,19 @@ def test_frames_ocr_respects_source_filter(tmp_path: Path) -> None:
 
     assert report.selected == 1
     assert report.results[0].source_id == first.source_id
+
+
+def test_frames_ocr_runs_with_concurrency(tmp_path: Path) -> None:
+    for index in range(3):
+        add_video_packet(tmp_path, f"video-{index}")
+    frames = FakeFrameExtractor((Frame(start_seconds=0.0, end_seconds=4.0, image=b"f"),))
+    ocr = FakeOcrAdapter({0.0: "text"})
+
+    report = runner(tmp_path, frames, ocr).run(FramesOcrQuery(concurrency=3))
+
+    assert report.selected == 3
+    assert report.created == 3
+    assert {item.source_id for item in report.results} == {
+        packet.source_id
+        for packet in FileSystemSourcePacketRepository(tmp_path).iter_packets()
+    }

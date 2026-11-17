@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib.util
+import os
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -38,28 +40,50 @@ class TranscriptionError(Exception):
 @dataclass(frozen=True)
 class FasterWhisperConfig:
     model_size: str = "small"
-    device: str = "cpu"
-    compute_type: str = "int8"
+    device: str = "auto"
+    compute_type: str = "auto"
     language: str | None = None
     beam_size: int = 5
+    cpu_threads: int = 0
+    num_workers: int = 1
+    fallback_to_cpu: bool = True
     temp_root: Path = Path("data/tmp/asr")
     max_media_bytes: int = 512 * 1024**2
 
     def __post_init__(self) -> None:
         if self.beam_size < 1:
             raise ValueError("beam_size must be positive")
+        if self.cpu_threads < 0:
+            raise ValueError("cpu_threads cannot be negative")
+        if self.num_workers < 1:
+            raise ValueError("num_workers must be at least 1")
         if self.max_media_bytes < 1:
             raise ValueError("max_media_bytes must be positive")
 
 
+def nvidia_library_paths() -> tuple[Path, ...]:
+    spec = importlib.util.find_spec("nvidia")
+    if spec is None or not spec.submodule_search_locations:
+        return ()
+    root = Path(next(iter(spec.submodule_search_locations)))
+    return tuple(
+        root / name / "bin"
+        for name in ("cublas", "cudnn", "cuda_nvrtc")
+        if (root / name / "bin").is_dir()
+    )
+
+
 class FasterWhisperTranscriber:
-    """Speech-to-text through faster-whisper; the dependency stays optional."""
+    """Speech-to-text through faster-whisper; GPU is used when its libraries resolve."""
 
     def __init__(self, config: FasterWhisperConfig | None = None) -> None:
         self._config = config or FasterWhisperConfig()
         self._config.temp_root.mkdir(parents=True, exist_ok=True)
         self._model: _WhisperModel | None = None
         self._version: str | None = None
+        self._active_device: str | None = None
+        self._active_compute_type: str | None = None
+        self._limitations: tuple[str, ...] = ()
 
     def prepare(self) -> None:
         if self._model is not None:
@@ -72,11 +96,43 @@ class FasterWhisperTranscriber:
                 'faster-whisper is not installed; run pip install -e ".[asr]"'
             ) from exc
         self._version = getattr(faster_whisper, "__version__", None)
-        self._model = WhisperModel(
-            self._config.model_size,
-            device=self._config.device,
-            compute_type=self._config.compute_type,
-        )
+        for path in nvidia_library_paths():
+            os.environ["PATH"] = f"{path}{os.pathsep}{os.environ.get('PATH', '')}"
+        last_error: Exception | None = None
+        for device, compute_type in self._attempts():
+            try:
+                self._model = WhisperModel(
+                    self._config.model_size,
+                    device=device,
+                    compute_type=compute_type,
+                    cpu_threads=self._config.cpu_threads,
+                    num_workers=self._config.num_workers,
+                )
+            except Exception as exc:
+                last_error = exc
+                continue
+            self._active_device = device
+            self._active_compute_type = compute_type
+            if device != self._requested_device():
+                self._limitations = ("gpu unavailable, transcribed on cpu",)
+            return
+        raise TranscriptionError(
+            f"faster-whisper model failed to load: {type(last_error).__name__}"
+        ) from last_error
+
+    def _requested_device(self) -> str:
+        return "cuda" if self._config.device == "auto" else self._config.device
+
+    def _attempts(self) -> tuple[tuple[str, str], ...]:
+        device = self._config.device
+        compute = self._config.compute_type
+        if device == "auto":
+            return (("cuda", "float16"), ("cpu", "int8"))
+        if compute == "auto":
+            compute = "float16" if device == "cuda" else "int8"
+        if self._config.fallback_to_cpu and device == "cuda":
+            return ((device, compute), ("cpu", "int8"))
+        return ((device, compute),)
 
     @property
     def provenance(self) -> Provenance:
@@ -91,11 +147,15 @@ class FasterWhisperTranscriber:
     def config(self) -> Mapping[str, JsonValue]:
         return {
             "model_size": self._config.model_size,
-            "device": self._config.device,
-            "compute_type": self._config.compute_type,
+            "device": self._active_device or self._config.device,
+            "compute_type": self._active_compute_type or self._config.compute_type,
             "language": self._config.language,
             "beam_size": self._config.beam_size,
         }
+
+    @property
+    def limitations(self) -> tuple[str, ...]:
+        return self._limitations
 
     def transcribe(self, content: BinaryIO) -> tuple[TranscriptSegment, ...]:
         self.prepare()
@@ -106,7 +166,7 @@ class FasterWhisperTranscriber:
             dir=self._config.temp_root,
             prefix="asr-",
         ) as temporary_directory:
-            media_path = Path(temporary_directory) / "media.bin"
+            media_path = Path(temporary_directory) / "media.mp4"
             self._write_bounded(content, media_path)
             try:
                 segments, _info = model.transcribe(

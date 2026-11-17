@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import BinaryIO, Literal, Protocol
@@ -54,6 +55,7 @@ class FramesOcrQuery:
     limit: int | None = None
     interval_seconds: float = 5.0
     max_frames: int = 12
+    concurrency: int = 1
 
     def __post_init__(self) -> None:
         if self.limit is not None and self.limit < 1:
@@ -62,6 +64,8 @@ class FramesOcrQuery:
             raise ValueError("interval_seconds must be positive")
         if self.max_frames < 1:
             raise ValueError("max_frames must be at least 1")
+        if self.concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,14 @@ class FramesOcrRunner:
 
     def run(self, query: FramesOcrQuery) -> FramesOcrReport:
         selected = self._select(query)
-        results = tuple(self._process(packet, query) for packet in selected)
+        if query.concurrency == 1 or len(selected) <= 1:
+            results = tuple(self._process(packet, query) for packet in selected)
+        else:
+            with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                futures = [
+                    pool.submit(self._process, packet, query) for packet in selected
+                ]
+                results = tuple(future.result() for future in futures)
         return FramesOcrReport(
             selected=len(results),
             created=sum(item.status == "created" for item in results),

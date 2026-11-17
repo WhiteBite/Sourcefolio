@@ -27,6 +27,12 @@ asr = [
   "faster-whisper",
   "av<16",
 ]
+asr-gpu = [
+  "faster-whisper",
+  "av<16",
+  "nvidia-cublas-cu12",
+  "nvidia-cudnn-cu12",
+]
 mcp = [
   "mcp>=2",
 ]
