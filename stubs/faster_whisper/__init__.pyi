@@ -20,3 +20,15 @@ class WhisperModel:
         beam_size: int = ...,
         vad_filter: bool = ...,
     ) -> tuple[Any, Any]: ...
+
+class BatchedInferencePipeline:
+    def __init__(self, model: WhisperModel) -> None: ...
+    def transcribe(
+        self,
+        audio: str,
+        *,
+        language: str | None = ...,
+        beam_size: int = ...,
+        vad_filter: bool = ...,
+        batch_size: int = ...,
+    ) -> tuple[Any, Any]: ...

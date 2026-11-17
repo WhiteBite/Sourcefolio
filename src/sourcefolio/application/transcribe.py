@@ -56,6 +56,7 @@ class TranscribeQuery:
     collections: tuple[str, ...] = ()
     source_ids: tuple[str, ...] = ()
     limit: int | None = None
+    refresh: bool = False
 
     def __post_init__(self) -> None:
         if self.limit is not None and self.limit < 1:
@@ -103,7 +104,7 @@ class TranscribeRunner:
 
     def run(self, query: TranscribeQuery) -> TranscribeReport:
         selected = self._select(query)
-        results = tuple(self._process(packet) for packet in selected)
+        results = tuple(self._process(packet, refresh=query.refresh) for packet in selected)
         return TranscribeReport(
             selected=len(results),
             created=sum(item.status == "created" for item in results),
@@ -133,7 +134,7 @@ class TranscribeRunner:
             selected = selected[: query.limit]
         return selected
 
-    def _process(self, packet: SourcePacket) -> TranscribeItemResult:
+    def _process(self, packet: SourcePacket, *, refresh: bool) -> TranscribeItemResult:
         artifact = _media_artifact(packet)
         if artifact is None:
             return TranscribeItemResult(
@@ -141,6 +142,13 @@ class TranscribeRunner:
                 capture_id=packet.capture_id,
                 status="skipped",
                 error="no audio or video artifact",
+            )
+        if not refresh and self._has_transcript(packet.capture_id):
+            return TranscribeItemResult(
+                source_id=packet.source_id,
+                capture_id=packet.capture_id,
+                status="skipped",
+                error="already transcribed",
             )
         try:
             self._transcriber.prepare()
@@ -175,6 +183,12 @@ class TranscribeRunner:
             segments=len(segments),
             records=created,
             error=f"{failed} segment(s) failed" if failed else None,
+        )
+
+    def _has_transcript(self, capture_id: CaptureId) -> bool:
+        return any(
+            record.request.kind == ExtractionKind.ASR_TEXT
+            for record in self._extractions.iter_for_capture(capture_id)
         )
 
     def _save_segment(

@@ -706,6 +706,7 @@ def _fetch_covers(args: argparse.Namespace) -> int:
             min_free_bytes=args.min_free_mb * 1024**2,
             covers_only=not full_media,
             impersonate=args.impersonate,
+            format_selector=str(getattr(args, "video_format", "best") or "best"),
         )
     )
     slideshows = GalleryDlTikTokSlidesAdapter(
@@ -887,6 +888,7 @@ def _transcribe(args: argparse.Namespace) -> int:
                 language=args.language,
                 cpu_threads=args.cpu_threads,
                 num_workers=args.num_workers,
+                batch_size=args.batch_size,
                 temp_root=Path(args.temp_dir).resolve(),
                 max_media_bytes=args.max_mb * 1024**2,
             )
@@ -897,6 +899,7 @@ def _transcribe(args: argparse.Namespace) -> int:
             collections=tuple(args.collection or ()),
             source_ids=tuple(args.source_id or ()),
             limit=args.limit,
+            refresh=args.refresh,
         )
     )
     output = {
@@ -2605,6 +2608,11 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch_media.add_argument("--yt-dlp", default="yt-dlp")
     fetch_media.add_argument("--gallery-dl", default="gallery-dl")
     fetch_media.add_argument("--impersonate", default="chrome")
+    fetch_media.add_argument(
+        "--video-format",
+        default="bv*[height<=1024]+ba/b",
+        help="yt-dlp format selector; the default caps resolution to keep the archive small",
+    )
     fetch_media.add_argument("--timeout", type=float, default=600)
     fetch_media.add_argument("--socket-timeout", type=int, default=30)
     fetch_media.add_argument("--max-mb", type=int, default=300)
@@ -2626,6 +2634,12 @@ def _build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument("--compute-type", default="auto")
     transcribe.add_argument("--cpu-threads", type=int, default=0)
     transcribe.add_argument("--num-workers", type=int, default=1)
+    transcribe.add_argument("--batch-size", type=int, default=8)
+    transcribe.add_argument(
+        "--refresh",
+        action="store_true",
+        help="re-transcribe captures that already have asr_text records",
+    )
     transcribe.add_argument("--language")
     transcribe.add_argument("--temp-dir", default="data/tmp/asr")
     transcribe.add_argument("--max-mb", type=int, default=512)

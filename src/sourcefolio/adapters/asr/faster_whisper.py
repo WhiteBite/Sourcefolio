@@ -33,6 +33,18 @@ class _WhisperModel(Protocol):
     ) -> tuple[Iterable[_WhisperSegment], object]: ...
 
 
+class _BatchedWhisperModel(Protocol):
+    def transcribe(
+        self,
+        audio: str,
+        *,
+        language: str | None,
+        beam_size: int,
+        vad_filter: bool,
+        batch_size: int,
+    ) -> tuple[Iterable[_WhisperSegment], object]: ...
+
+
 class TranscriptionError(Exception):
     """A transcription failure whose message is safe to persist."""
 
@@ -44,6 +56,7 @@ class FasterWhisperConfig:
     compute_type: str = "auto"
     language: str | None = None
     beam_size: int = 5
+    batch_size: int = 8
     cpu_threads: int = 0
     num_workers: int = 1
     fallback_to_cpu: bool = True
@@ -53,6 +66,8 @@ class FasterWhisperConfig:
     def __post_init__(self) -> None:
         if self.beam_size < 1:
             raise ValueError("beam_size must be positive")
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
         if self.cpu_threads < 0:
             raise ValueError("cpu_threads cannot be negative")
         if self.num_workers < 1:
@@ -80,6 +95,7 @@ class FasterWhisperTranscriber:
         self._config = config or FasterWhisperConfig()
         self._config.temp_root.mkdir(parents=True, exist_ok=True)
         self._model: _WhisperModel | None = None
+        self._batched: _BatchedWhisperModel | None = None
         self._version: str | None = None
         self._active_device: str | None = None
         self._active_compute_type: str | None = None
@@ -90,7 +106,7 @@ class FasterWhisperTranscriber:
             return
         try:
             import faster_whisper
-            from faster_whisper import WhisperModel
+            from faster_whisper import BatchedInferencePipeline, WhisperModel
         except ImportError as exc:
             raise TranscriptionError(
                 'faster-whisper is not installed; run pip install -e ".[asr]"'
@@ -101,13 +117,17 @@ class FasterWhisperTranscriber:
         last_error: Exception | None = None
         for device, compute_type in self._attempts():
             try:
-                self._model = WhisperModel(
+                model = WhisperModel(
                     self._config.model_size,
                     device=device,
                     compute_type=compute_type,
                     cpu_threads=self._config.cpu_threads,
                     num_workers=self._config.num_workers,
                 )
+                if self._config.batch_size > 1:
+                    self._batched = BatchedInferencePipeline(model)
+                else:
+                    self._model = model
             except Exception as exc:
                 last_error = exc
                 continue
@@ -151,6 +171,7 @@ class FasterWhisperTranscriber:
             "compute_type": self._active_compute_type or self._config.compute_type,
             "language": self._config.language,
             "beam_size": self._config.beam_size,
+            "batch_size": self._config.batch_size,
         }
 
     @property
@@ -160,7 +181,8 @@ class FasterWhisperTranscriber:
     def transcribe(self, content: BinaryIO) -> tuple[TranscriptSegment, ...]:
         self.prepare()
         model = self._model
-        if model is None:
+        batched = self._batched
+        if model is None and batched is None:
             raise TranscriptionError("transcription model is not loaded")
         with tempfile.TemporaryDirectory(
             dir=self._config.temp_root,
@@ -169,12 +191,23 @@ class FasterWhisperTranscriber:
             media_path = Path(temporary_directory) / "media.mp4"
             self._write_bounded(content, media_path)
             try:
-                segments, _info = model.transcribe(
-                    str(media_path),
-                    language=self._config.language,
-                    beam_size=self._config.beam_size,
-                    vad_filter=True,
-                )
+                if batched is not None:
+                    segments, _info = batched.transcribe(
+                        str(media_path),
+                        language=self._config.language,
+                        beam_size=self._config.beam_size,
+                        vad_filter=True,
+                        batch_size=self._config.batch_size,
+                    )
+                elif model is None:
+                    raise TranscriptionError("transcription model is not loaded")
+                else:
+                    segments, _info = model.transcribe(
+                        str(media_path),
+                        language=self._config.language,
+                        beam_size=self._config.beam_size,
+                        vad_filter=True,
+                    )
                 return tuple(
                     TranscriptSegment(
                         start_seconds=float(segment.start),

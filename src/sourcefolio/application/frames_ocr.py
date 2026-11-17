@@ -115,9 +115,7 @@ class FramesOcrRunner:
             results = tuple(self._process(packet, query) for packet in selected)
         else:
             with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
-                futures = [
-                    pool.submit(self._process, packet, query) for packet in selected
-                ]
+                futures = [pool.submit(self._process, packet, query) for packet in selected]
                 results = tuple(future.result() for future in futures)
         return FramesOcrReport(
             selected=len(results),

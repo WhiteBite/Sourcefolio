@@ -34,10 +34,18 @@ NOW = datetime(2026, 11, 17, 12, 0, tzinfo=UTC)
 
 
 class FakeTranscriber:
-    def __init__(self, segments: tuple[TranscriptSegment, ...], *, fail: bool = False) -> None:
+    def __init__(
+        self,
+        segments: tuple[TranscriptSegment, ...],
+        *,
+        fail: bool = False,
+        config: Mapping[str, JsonValue] | None = None,
+    ) -> None:
         self._segments = segments
         self._fail = fail
+        self._config = config or {"model_size": "fake"}
         self.prepared = False
+        self.calls = 0
 
     def prepare(self) -> None:
         self.prepared = True
@@ -53,9 +61,10 @@ class FakeTranscriber:
 
     @property
     def config(self) -> Mapping[str, JsonValue]:
-        return {"model_size": "fake"}
+        return self._config
 
     def transcribe(self, content: BinaryIO) -> tuple[TranscriptSegment, ...]:
+        self.calls += 1
         if self._fail:
             raise RuntimeError("asr boom")
         return self._segments
@@ -159,3 +168,45 @@ def test_transcribe_skips_empty_segments(tmp_path: Path) -> None:
 
     assert report.segments == 2
     assert report.records == 1
+
+
+def test_transcribe_keeps_records_when_config_changes(tmp_path: Path) -> None:
+    packet = add_video_packet(tmp_path, "one")
+    runner(tmp_path, FakeTranscriber((TranscriptSegment(0.0, 8.0, "coarse segment"),))).run(
+        TranscribeQuery()
+    )
+    batched = FakeTranscriber(
+        (TranscriptSegment(0.0, 8.0, "batched"),), config={"model_size": "fake", "batch_size": 8}
+    )
+
+    report = runner(tmp_path, batched).run(TranscribeQuery())
+
+    assert report.records == 0
+    assert report.skipped == 1
+    assert batched.calls == 0
+    assert report.results[0].error == "already transcribed"
+    records = list(
+        FileSystemExtractionRepository(tmp_path / "derived").iter_for_capture(packet.capture_id)
+    )
+    assert len(records) == 1
+    assert records[0].text == "coarse segment"
+
+
+def test_transcribe_refresh_rewrites_with_current_config(tmp_path: Path) -> None:
+    packet = add_video_packet(tmp_path, "one")
+    runner(tmp_path, FakeTranscriber((TranscriptSegment(0.0, 8.0, "coarse segment"),))).run(
+        TranscribeQuery()
+    )
+    batched = FakeTranscriber(
+        (TranscriptSegment(0.0, 8.0, "batched"),), config={"model_size": "fake", "batch_size": 8}
+    )
+
+    report = runner(tmp_path, batched).run(TranscribeQuery(refresh=True))
+
+    assert batched.calls == 1
+    assert report.records == 1
+    assert report.created == 1
+    records = list(
+        FileSystemExtractionRepository(tmp_path / "derived").iter_for_capture(packet.capture_id)
+    )
+    assert {record.text for record in records} == {"coarse segment", "batched"}

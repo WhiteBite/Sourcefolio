@@ -205,6 +205,5 @@ def test_frames_ocr_runs_with_concurrency(tmp_path: Path) -> None:
     assert report.selected == 3
     assert report.created == 3
     assert {item.source_id for item in report.results} == {
-        packet.source_id
-        for packet in FileSystemSourcePacketRepository(tmp_path).iter_packets()
+        packet.source_id for packet in FileSystemSourcePacketRepository(tmp_path).iter_packets()
     }
