@@ -360,6 +360,8 @@ class UiViewProjection:
             "entities": list(note.entities) if note is not None else [],
             "mechanics": list(note.mechanics) if note is not None else [],
             "facts": list(note.facts) if note is not None else [],
+            "links": list(note.links) if note is not None else [],
+            "repositories": list(note.repositories) if note is not None else [],
             "needs_media": note.needs_media if note is not None else False,
             "described": note is not None,
         }
@@ -1835,6 +1837,34 @@ main.wrap[hidden] { display: none; }
       item.facts.forEach(function (f) { ful.appendChild(el('li', null, f)); });
       fsec.appendChild(ful);
       body.appendChild(fsec);
+    }
+    if (item.repositories && item.repositories.length) {
+      var rsec = el('section', 'dsec block');
+      rsec.appendChild(el('h3', null, 'Репозитории'));
+      var rlist = el('div', 'dtags');
+      item.repositories.forEach(function (url) {
+        var a = el('a', 'tag topic', url.replace('https://', ''));
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        rlist.appendChild(a);
+      });
+      rsec.appendChild(rlist);
+      body.appendChild(rsec);
+    }
+    if (item.links && item.links.length) {
+      var lsec = el('section', 'dsec block');
+      lsec.appendChild(el('h3', null, 'Ссылки'));
+      var llist = el('div', 'dtags');
+      item.links.forEach(function (url) {
+        var a = el('a', 'tag', url.replace('https://', ''));
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        llist.appendChild(a);
+      });
+      lsec.appendChild(llist);
+      body.appendChild(lsec);
     }
     if (item.needs_media) {
       var nm = el('section', 'dsec block');

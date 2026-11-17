@@ -16,6 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
+from sourcefolio.adapters.asr import FasterWhisperConfig, FasterWhisperTranscriber
 from sourcefolio.adapters.doctor_probe import (
     FileSystemEnvironmentProbe,
     SubprocessToolProbe,
@@ -143,6 +144,7 @@ from sourcefolio.application.search_evaluation import SearchEvaluationSet, Searc
 from sourcefolio.application.slides_fetch import FetchSlidesQuery, FetchSlidesRunner
 from sourcefolio.application.source_cards import SourceCardProjection
 from sourcefolio.application.tag_index import TagIndexProjection
+from sourcefolio.application.transcribe import TranscribeQuery, TranscribeRunner
 from sourcefolio.application.triage import IdeaScaffolder
 from sourcefolio.application.ui_serve import UiHttpServer
 from sourcefolio.application.ui_view import UiViewProjection, registry_view
@@ -867,6 +869,53 @@ def _run_ocr(args: argparse.Namespace, query: OcrBacklogQuery) -> int:
         ).encode("utf-8")
         write_immutable_bytes(report_path, data)
         output["report_path"] = str(report_path)
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 1 if report.failed else 0
+
+
+def _transcribe(args: argparse.Namespace) -> int:
+    archive_root = Path(args.archive_dir).resolve()
+    derived_root = Path(args.derived_dir).resolve()
+    report = TranscribeRunner(
+        packets=FileSystemSourcePacketRepository(archive_root),
+        artifacts=FileSystemArtifactStore(archive_root),
+        transcriber=FasterWhisperTranscriber(
+            FasterWhisperConfig(
+                model_size=args.model,
+                device=args.device,
+                compute_type=args.compute_type,
+                language=args.language,
+                temp_root=Path(args.temp_dir).resolve(),
+                max_media_bytes=args.max_mb * 1024**2,
+            )
+        ),
+        extractions=FileSystemExtractionRepository(derived_root),
+    ).run(
+        TranscribeQuery(
+            collections=tuple(args.collection or ()),
+            source_ids=tuple(args.source_id or ()),
+            limit=args.limit,
+        )
+    )
+    output = {
+        "selected": report.selected,
+        "created": report.created,
+        "skipped": report.skipped,
+        "failed": report.failed,
+        "segments": report.segments,
+        "records": report.records,
+        "results": [
+            {
+                "source_id": item.source_id,
+                "capture_id": item.capture_id,
+                "status": item.status,
+                "segments": item.segments,
+                "records": item.records,
+                "error": item.error,
+            }
+            for item in report.results
+        ],
+    }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 1 if report.failed else 0
 
@@ -2555,6 +2604,23 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch_media.add_argument("--min-free-mb", type=int, default=1024)
     fetch_media.add_argument("--dry-run", action="store_true")
     fetch_media.set_defaults(handler=_fetch_covers, full_media=True, include_existing=False)
+
+    transcribe = subcommands.add_parser(
+        "transcribe",
+        help="transcribe archived media into timestamped ASR derived text",
+    )
+    transcribe.add_argument("--archive-dir", default="data/archive")
+    transcribe.add_argument("--derived-dir", default="data/derived")
+    transcribe.add_argument("--collection", action="append")
+    transcribe.add_argument("--source-id", action="append")
+    transcribe.add_argument("--limit", type=int)
+    transcribe.add_argument("--model", default="small")
+    transcribe.add_argument("--device", default="cpu")
+    transcribe.add_argument("--compute-type", default="int8")
+    transcribe.add_argument("--language")
+    transcribe.add_argument("--temp-dir", default="data/tmp/asr")
+    transcribe.add_argument("--max-mb", type=int, default=512)
+    transcribe.set_defaults(handler=_transcribe)
 
     frames_ocr = subcommands.add_parser(
         "frames-ocr",

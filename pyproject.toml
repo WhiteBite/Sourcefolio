@@ -23,6 +23,10 @@ media = [
 slides = [
   "gallery-dl",
 ]
+asr = [
+  "faster-whisper",
+  "av<16",
+]
 mcp = [
   "mcp>=2",
 ]

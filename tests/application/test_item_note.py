@@ -20,6 +20,7 @@ from sourcefolio.application.item_note import (
     ItemNoteQuery,
     ItemNoteRunner,
     build_item_prompt,
+    extract_links,
 )
 from sourcefolio.domain.common import ActorKind, Provenance
 from sourcefolio.domain.source import (
@@ -384,6 +385,63 @@ def test_item_note_parses_structured_lists() -> None:
     assert note.entities == ("agent-desktop", "Claude Code")
     assert note.mechanics == ("reads the accessibility tree",)
     assert note.facts == ("273 tokens instead of 4000",)
+
+
+def test_extract_links_dedupes_and_flags_repositories() -> None:
+    text = (
+        "Смотри https://github.com/vercel-labs/agent-desktop и "
+        "https://example.com/tool and https://github.com/vercel-labs/agent-desktop."
+    )
+
+    links = extract_links(text)
+
+    assert links == (
+        "https://github.com/vercel-labs/agent-desktop",
+        "https://example.com/tool",
+    )
+    assert ItemNote.from_text(
+        json.dumps(GOOD),
+        source_id="src_one",
+        capture_id="cap_one",
+        model="test-model",
+        prompt_fingerprint="fp",
+        evidence_material=text,
+        clock=lambda: NOW,
+    ).repositories == ("https://github.com/vercel-labs/agent-desktop",)
+
+
+def test_item_note_resolves_bare_repository_references() -> None:
+    note = ItemNote.from_text(
+        json.dumps(GOOD),
+        source_id="src_one",
+        capture_id="cap_one",
+        model="test-model",
+        prompt_fingerprint="fp",
+        evidence_material="repo: github.com/vercel-labs/agent-desktop and https://example.com/x",
+        self_url="https://www.tiktok.com/@x/video/1",
+        clock=lambda: NOW,
+    )
+
+    assert note.repositories == ("https://github.com/vercel-labs/agent-desktop",)
+    assert note.links == ("https://example.com/x",)
+
+
+def test_item_note_drops_model_links_absent_from_source() -> None:
+    payload = dict(GOOD)
+    payload["links"] = ["https://github.com/invented/repo"]
+
+    note = ItemNote.from_text(
+        json.dumps(payload, ensure_ascii=False),
+        source_id="src_one",
+        capture_id="cap_one",
+        model="test-model",
+        prompt_fingerprint="fp",
+        evidence_material="текст без ссылок",
+        clock=lambda: NOW,
+    )
+
+    assert note.links == ()
+    assert note.repositories == ()
 
 
 def test_item_note_counts_low_confidence(tmp_path: Path) -> None:

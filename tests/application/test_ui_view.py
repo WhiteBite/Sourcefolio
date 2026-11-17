@@ -288,6 +288,8 @@ def test_ui_view_writes_single_self_contained_page(tmp_path: Path) -> None:
         "entities",
         "mechanics",
         "facts",
+        "links",
+        "repositories",
         "needs_media",
         "described",
     }

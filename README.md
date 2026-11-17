@@ -135,7 +135,21 @@ sourcefolio frames-ocr \
   --tessdata-dir data/tessdata
 ```
 
-`frames-ocr` выбирает кадры через ffmpeg (один на `--interval` секунд, максимум `--max-frames`), прогоняет каждый через Tesseract и пишет derived-записи с типизированным TIMESTAMP-локатором `(start_seconds, end_seconds)` — в `data/derived/extractions/`, raw capture не мутируется. Повтор идемпотентен по request id; ошибки отдельных кадров не роняют прогон. `item-note` подхватывает этот текст автоматически: в живом тесте кадры дали `agent-desktop`, `npm i -g agent-desktop`, `Acts on refs, not pixels`, `snapshot --app Maps -i`, `--agent-id a1 click "Zoom In"`.
+`frames-ocr` выбирает кадры через ffmpeg (один на `--interval` секунд, максимум `--max-frames`), прогоняет каждый через Tesseract и пишет derived-записи с типизированным TIMESTAMP-локатором `(start_seconds, end_seconds)` — в `data/derived/extractions/`, raw capture не мутируется. Повтор идемпотентен по request id; ошибки отдельных кадров не роняют прогон.
+
+Транскрипт речи (локальный ASR, optional extra):
+
+```bash
+python -m pip install -e '.[asr]'
+sourcefolio transcribe \
+  --source-id src_<id> \
+  --language ru \
+  --model small
+```
+
+`transcribe` пишет `asr_text`-записи с TIMESTAMP-локаторами: речь разбита на сегменты, повтор идемпотентен по request id, ошибка отдельного сегмента не роняет прогон. Модель скачивается при первом запуске; extra фиксирует `av<16`, потому что `faster-whisper` 1.2 несовместим с `av>=16`. Без extra команда падает с подсказкой про `.[asr]`.
+
+`item-note` подхватывает этот текст автоматически: в живом тесте кадры дали `agent-desktop`, `npm i -g agent-desktop`, `Acts on refs, not pixels`, `snapshot --app Maps -i`, `--agent-id a1 click "Zoom In"`, а транскрипт — «Верцель выложили в Open Source агент Desktop» и «273 токена вместо почти 4000, примерно в 14 раз дешевле».
 
 `--limit 10` подходит для первого пилота. `tiktok-download` по-прежнему не объявляет slideshow решённым. Вместе с видео архивируется обложка поста (`--write-thumbnail`): она сохраняется как `original_image` и даёт превью в `render-ui`. Для слайдшоу используется отдельная operation:
 
@@ -485,7 +499,7 @@ sourcefolio item-note \
   --report data/reports/item-notes-001.json
 ```
 
-На элемент пишется immutable запись `item-note/v1` в `data/derived/item-notes/<source_id>/<capture_id>__<hash>.json`: `summary` (о чём элемент, на языке исходного текста), `value` (что конкретно можно взять), `topics` (1–6 широких доменов вида `llm-orchestration`; имена продуктов, компаний и репозиториев в теги не идут — они живут в `value`), `kind` (`tool`/`library`/`technique`/`design-pattern`/`model`/`dataset`/`idea`/`news`/`entertainment`), `confidence` и `evidence` — дословная цитата из исходного текста. Элементы идут в том же pre-ranked порядке, что и в `registry-extract`, поэтому `--limit N` описывает ровно те N, которые роутер возьмёт первыми. Вход модели: подпись, автор, комментарии и уже сохранённый OCR-текст; визуал и звук не читаются. `--concurrency` (по умолчанию 4) задаёт число параллельных запросов к модели, порядок в отчёте сохраняется. Ответы кэшируются в `data/derived/item-notes/`, повторный прогон пропускает неизменённые элементы, `--refresh` перезапрашивает, `--dry-run` печатает первые промпты в stderr и ничего не пишет. Ошибки не маскируются: ответ без JSON, без `summary` или с неизвестным `kind` делает элемент `failed`, запись и кэш не создаются, команда завершается с exit code 1; цитата, которой нет в исходном тексте, отбрасывается с limitation `evidence quote not found in source text`.
+На элемент пишется immutable запись `item-note/v1` в `data/derived/item-notes/<source_id>/<capture_id>__<hash>.json`: `summary` (о чём элемент, на языке исходного текста), `value` (что конкретно можно взять), `topics` (1–6 широких доменов вида `llm-orchestration`; имена продуктов, компаний и репозиториев в теги не идут — они живут в `value`), `kind` (`tool`/`library`/`technique`/`design-pattern`/`model`/`dataset`/`idea`/`news`/`entertainment`), `confidence`, `entities`, `mechanics` (как это работает), `facts` (цифры, ограничения, платформы), `links` и `repositories` (URL из текста, детерминированно; ссылка на сам источник исключена, `github.com/owner/repo` нормализуется), `evidence` — дословная цитата. Элементы идут в том же pre-ranked порядке, что и в `registry-extract`, поэтому `--limit N` описывает ровно те N, которые роутер возьмёт первыми. Вход модели: подпись, автор, комментарии, OCR-текст (обложка и кадры) и ASR-транскрипт, если они уже извлечены. `--concurrency` (по умолчанию 4) задаёт число параллельных запросов к модели, порядок в отчёте сохраняется. Ответы кэшируются в `data/derived/item-notes/`, повторный прогон пропускает неизменённые элементы, `--refresh` перезапрашивает, `--dry-run` печатает первые промпты в stderr и ничего не пишет. Ошибки не маскируются: ответ без JSON, без `summary` или с неизвестным `kind` делает элемент `failed`, запись и кэш не создаются, команда завершается с exit code 1; цитата, которой нет в исходном тексте, отбрасывается с limitation `evidence quote not found in source text`.
 
 `project-obsidian` подхватывает заметки: в карточке источника появляются секции `Summary`/`Value`/`Topics` и свойства `item_kind`/`item_confidence`/`item_topics`, а в `<vault>/_generated/sourcefolio/tags/` — `index.md` со счётчиками тегов и страница на каждый тег со ссылками на карточки. Это machine-inference, не `creator_claim`.
 

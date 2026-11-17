@@ -8,9 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import JsonValue
 
+from sourcefolio.application.entity_extraction import find_repositories
 from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
@@ -26,7 +28,8 @@ SYSTEM_PROMPT = (
     "Return ONLY one JSON object, no prose and no code fences, with this exact shape: "
     '{"summary": string, "value": string, "topics": [string], "kind": string, '
     '"confidence": "high"|"medium"|"low", "evidence": string, '
-    '"entities": [string], "mechanics": [string], "facts": [string]}. '
+    '"entities": [string], "mechanics": [string], "facts": [string], '
+    '"links": [string]}. '
     "summary is one or two sentences in the language of the item: what the item is about. "
     "value is what a developer could concretely take from it, or an empty string when "
     "the item carries no transferable content. "
@@ -44,6 +47,8 @@ SYSTEM_PROMPT = (
     "repositories, products, services, commands. Copy names verbatim. "
     "mechanics lists how the thing works or what the approach is, one short sentence each. "
     "facts lists concrete numbers, limits, platforms or measurements stated in the text. "
+    "links lists URLs that appear in the provided text, copied verbatim; never construct, "
+    "complete or guess a URL. Repositories are usually github.com or gitlab.com links. "
     "Prefer text from OCR and transcripts over the caption; the OCR lines come from the "
     "screen, so commands and product names are often there. "
     "Never claim that the video lacks details. Judge only the provided text, and when it is "
@@ -64,6 +69,9 @@ _MAX_LIST_CHARS = 240
 _MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _TOPIC_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_LINK_PATTERN = re.compile(r"https?://[^\s<>\"')]+[^\s<>\"').,;:]")
+_REPO_HOSTS = ("github.com", "gitlab.com", "bitbucket.org", "codeberg.org")
+_MAX_LINKS = 10
 
 ItemKind = Literal[
     "tool",
@@ -165,6 +173,8 @@ class ItemNote:
     entities: tuple[str, ...] = ()
     mechanics: tuple[str, ...] = ()
     facts: tuple[str, ...] = ()
+    links: tuple[str, ...] = ()
+    repositories: tuple[str, ...] = ()
     needs_media: bool = False
 
     def to_payload(self) -> dict[str, JsonValue]:
@@ -185,6 +195,8 @@ class ItemNote:
             "entities": list(self.entities),
             "mechanics": list(self.mechanics),
             "facts": list(self.facts),
+            "links": list(self.links),
+            "repositories": list(self.repositories),
             "needs_media": self.needs_media,
         }
 
@@ -209,6 +221,8 @@ class ItemNote:
             entities=_as_list(payload.get("entities"), _MAX_ENTITIES),
             mechanics=_as_list(payload.get("mechanics"), _MAX_MECHANICS),
             facts=_as_list(payload.get("facts"), _MAX_FACTS),
+            links=_as_list(payload.get("links"), _MAX_LINKS),
+            repositories=_as_list(payload.get("repositories"), _MAX_LINKS),
             needs_media=bool(payload.get("needs_media")),
         )
 
@@ -223,6 +237,7 @@ class ItemNote:
         prompt_fingerprint: str,
         evidence_material: str,
         clock: Callable[[], datetime] | None = None,
+        self_url: str | None = None,
         needs_media: bool = False,
         extra_limitations: tuple[str, ...] = (),
     ) -> ItemNote:
@@ -231,6 +246,10 @@ class ItemNote:
         if not summary:
             raise ValueError("item note has no summary")
         limitations: list[str] = list(extra_limitations)
+        links = tuple(url for url in extract_links(evidence_material) if url != self_url)
+        for candidate in _as_list(payload.get("links"), _MAX_LINKS):
+            if candidate != self_url and candidate in evidence_material and candidate not in links:
+                links = (*links, candidate)[:_MAX_LINKS]
         evidence = _as_text(payload.get("evidence"), _MAX_EVIDENCE_CHARS)
         if evidence and " ".join(evidence_material.split()).find(" ".join(evidence.split())) == -1:
             limitations.append("evidence quote not found in source text")
@@ -251,6 +270,12 @@ class ItemNote:
             entities=_as_list(payload.get("entities"), _MAX_ENTITIES),
             mechanics=_as_list(payload.get("mechanics"), _MAX_MECHANICS),
             facts=_as_list(payload.get("facts"), _MAX_FACTS),
+            links=links,
+            repositories=tuple(
+                dict.fromkeys(
+                    (*find_repositories(evidence_material), *(u for u in links if _is_repo(u)))
+                )
+            )[:_MAX_LINKS],
             needs_media=needs_media,
         )
 
@@ -286,6 +311,24 @@ def _as_list(value: object, limit: int) -> tuple[str, ...]:
         if len(items) == limit:
             break
     return tuple(items)
+
+
+def _is_repo(url: str) -> bool:
+    host = urlsplit(url).netloc.lower()
+    if not any(host == name or host.endswith("." + name) for name in _REPO_HOSTS):
+        return False
+    return len([part for part in urlsplit(url).path.split("/") if part]) >= 2
+
+
+def extract_links(text: str, limit: int = _MAX_LINKS) -> tuple[str, ...]:
+    links: list[str] = []
+    for match in _LINK_PATTERN.findall(text):
+        candidate = match.rstrip(".,;:)")
+        if candidate not in links:
+            links.append(candidate)
+        if len(links) == limit:
+            break
+    return tuple(links)
 
 
 def _as_limitations(value: object) -> tuple[str, ...]:
@@ -526,6 +569,7 @@ class ItemNoteRunner:
                 prompt_fingerprint=fingerprint,
                 evidence_material=user_prompt,
                 clock=self._clock,
+                self_url=packet.source.canonical_url,
                 needs_media=needs_media,
                 extra_limitations=extra_limitations,
             )

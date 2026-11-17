@@ -188,6 +188,7 @@ class SourceCardProjection:
                 "item_confidence": note.confidence if note is not None else None,
                 "item_topics": list(note.topics) if note is not None else None,
                 "item_evidence": (note.evidence or None) if note is not None else None,
+                "item_repositories": list(note.repositories) if note is not None else None,
             },
             schema_version="source-card/v1",
             generator_version="3",
@@ -243,6 +244,10 @@ class SourceCardProjection:
                     "",
                 ]
             )
+            if note.repositories:
+                lines.extend(["## Repositories", ""])
+                lines.extend(f"- {_link(url, url)}" for url in note.repositories)
+                lines.append("")
             if note.limitations:
                 lines.extend([f"- Note limitations: {escape('; '.join(note.limitations))}", ""])
         if comments:
