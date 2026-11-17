@@ -52,6 +52,7 @@
 33. `serve`: локальный HTTP-сервер архива — отдаёт тот же браузер, что `render-ui`, вместе с превью-артефактами (Range) и записывает triage/заголовок/«зачем сохранил» прямо в human `ideas/` через `POST /api/note`.
 34. Реестр кандидатов: `registry-extract`/`registry-build`/`registry-queue`/`candidate-decide` превращают captures в per-project очередь разработок — заякоренные цитаты, трёхсостоянные вердикты, content-addressed append-only snapshots, human-решения с обязательным `approved_by` и browser-вид «Проекты» (`GET /api/registry`, `POST /api/candidate`). Без auto-accept и без межпроектного ранжирования.
 35. `item-note`: описание и теги каждого элемента (`summary`, `value`, `topics`, `kind`, `confidence`, `evidence`) в immutable `item-note/v1`; из них строятся секции карточки источника и generated-индекс `tags/`, а `registry-extract` получает структурированный разбор вместо одной подписи.
+36. `visual-note`: визуальное чтение кадров (`layout`, `components`, `palette`, `typography`, `reusable`) в `visual-note/v1`, с проверкой видимого текста против OCR того же кадра.
 
 ## Быстрый старт
 
@@ -288,6 +289,7 @@ sourcefolio schema ocr-backlog-report
 sourcefolio schema ocr-evaluation
 sourcefolio schema ocr-evaluation-report
 sourcefolio schema collection-capture
+sourcefolio schema visual-note
 ```
 
 ## TikTok collections → база знаний
@@ -550,6 +552,20 @@ sourcefolio candidate-decide \
 
 `registry-build` дедуплицирует упоминания по детерминированным ключам (репозиторий — `repo:<host>/<owner>/<repo>`, остальное — slug имени) и пишет content-addressed append-only снапшот `registry-snapshot/v1` в `data/derived/registry/snapshots/` с атомарным указателем `latest.json`; повторный прогон не мутирует принятые записи, а исчезнувший кандидат с человеческим решением (`accepted`, `rejected` или `deferred`) выживает как `stale` и помечается так в очереди, заметках, браузере и context brief. `--archive-dir` добавляет freshness-счётчики: `routes_ignored` (старые маршруты, проигнорированные в пользу нового на ту же пару источник+проект) и `unrouted_captures` — число latest captures без маршрута хотя бы для одного проекта; флаг `--show-unrouted` дополнительно печатает список `unrouted_capture_ids`. Сохранённые маршруты неизменяемы: повторный прогон не переписывает их, а создаёт новые только при смене идентичности маршрута (модель, профиль проекта, текст источника или вход промпта, включая system prompt), а `registry-build` оставляет для каждой пары источник+проект самый новый маршрут. Ручное слияние двух ключей — через `candidate-decide --merge-into <candidate_id>`. `registry-queue` упорядочивает кандидатов только внутри проекта (status → fit → score → mention_count → свежесть), пишет generated-заметки `registry-view/v1` в `<vault>/_generated/sourcefolio/registry/` и через `--archive-dir` ссылается на source card последнего capture источника; межпроектного ранжирования нет. `--min-fit low|medium|high` скрывает кандидатов ниже порога (по умолчанию показываются все) и печатает их число в `hidden_by_fit` — на реальном корпусе большинство кандидатов идёт с `fit: low`, так что `--min-fit medium` даёт рабочую очередь, а не свалку. `candidate-decide` пишет human-заметку в `<vault>/candidates/<candidate_id>.md`: статус `inbox`/`accepted`/`rejected`/`deferred`, для любого кроме `inbox` обязателен `--approved-by` (auto-accept нет). `--outcome "<text>"` записывает результат и `outcome_at`, пустая строка очищает их, отсутствие флага сохраняет прежние значения; непустой результат вместе со `inbox` отклоняется. Результат показывается в очередях, заметках и browser-виде «Проекты». Те же решения доступны в browser-виде «Проекты» через `GET /api/registry` и `POST /api/candidate` (заголовок `X-Sourcefolio: 1`).
 
+## Дизайн с кадров
+
+`visual-note` читает кадры видео визуальной моделью и пишет `visual-note/v1` в `data/derived/visual-notes/`: `summary`, `layout`, `components`, `palette`, `typography`, `interactions`, `reusable`, `text_quotes`, `grounded`, `limitations`. Кадр в текст не сжимается: он остаётся в видео-артефакте, а заметка описывает компоновку, иерархию и типографику, которых OCR не видит.
+
+```bash
+sourcefolio visual-note \
+  --collection дизайн \
+  --interval 5 \
+  --max-frames 8 \
+  --concurrency 2
+```
+
+Видимый текст из `text_quotes` сверяется с OCR-записями того же кадра по пересечению TIMESTAMP-интервалов: несовпавшая цитата отбрасывается с limitation `visible text quote not found in this frame's ocr`, кадр без подтверждённого текста получает `grounded: false`. Так выдумка ловится механически: в замере `zqwen-vl-8b` придумал заголовок, которого на кадре нет, а `qwen3.5-omni-flash` и `qwen3.5-ocr` описали реальный экран за 5.4 и 3.7 s. Повтор пропускает кадры с той же моделью и отпечатком промпта, `--refresh` перезапрашивает, `--dry-run` печатает промпт в stderr. Нужен ffmpeg в PATH и ключ модели; slide-посты в v1 не читаются.
+
 ## Локальный браузер архива
 
 `render-ui` пишет самодостаточную HTML-страницу без медиа. `serve` поднимает локальный HTTP-сервер и отдаёт тот же интерфейс вместе с артефактами (превью и видео через Range) и записывает triage прямо из браузера:
@@ -576,7 +592,7 @@ python -m pip install -e ".[mcp]"
 sourcefolio-mcp
 ```
 
-Сервер отдаёт CLI как MCP tools: `search`, `evidence_pack`, `import_collections`, `fetch_slides`, `project_obsidian`, `scaffold_ideas`, `llm_catalog`, `repo_catalog`, `project_fit`, `registry_extract`, `registry_build`, `registry_queue`, `candidate_decide`, `archive_audit`, `capture_report`, `schema`, `context`, `scaffold_projects`, `decision_new`, `decision_search`, `ask`, `profile_draft`. Каждый tool принимает те же параметры, что и соответствующая команда, и возвращает её stdout или `error (exit N)`. Инструменты помечены read/write (`read_only_hint`, `destructive_hint`, `open_world_hint`); `decision_new` требует непустой `title`; список проектов передаётся параметром `project_ids`. Запускать сервер можно и консольным скриптом `sourcefolio-mcp`, и через `python -m sourcefolio.mcp_server`.
+Сервер отдаёт CLI как MCP tools: `search`, `evidence_pack`, `import_collections`, `fetch_slides`, `project_obsidian`, `scaffold_ideas`, `llm_catalog`, `repo_catalog`, `project_fit`, `registry_extract`, `registry_build`, `registry_queue`, `candidate_decide`, `archive_audit`, `capture_report`, `schema`, `context`, `scaffold_projects`, `decision_new`, `decision_search`, `ask`, `profile_draft`, `visual_note`. Каждый tool принимает те же параметры, что и соответствующая команда, и возвращает её stdout или `error (exit N)`. Инструменты помечены read/write (`read_only_hint`, `destructive_hint`, `open_world_hint`); `decision_new` требует непустой `title`; список проектов передаётся параметром `project_ids`. Запускать сервер можно и консольным скриптом `sourcefolio-mcp`, и через `python -m sourcefolio.mcp_server`.
 
 Пример регистрации в `opencode.json` (локальный сервер, machine-specific путь к venv; файл gitignored):
 

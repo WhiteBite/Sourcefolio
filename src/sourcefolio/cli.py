@@ -35,8 +35,10 @@ from sourcefolio.adapters.filesystem.extractions import FileSystemExtractionRepo
 from sourcefolio.adapters.filesystem.item_notes import FileSystemItemNoteStore
 from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
+from sourcefolio.adapters.filesystem.visual_notes import FileSystemVisualNoteStore
 from sourcefolio.adapters.github import GitHubRepoClient, GitHubRepoConfig
 from sourcefolio.adapters.llm import OpenAIChatClient, OpenAIChatConfig
+from sourcefolio.adapters.llm.openai_vision import OpenAIVisionClient, OpenAIVisionConfig
 from sourcefolio.adapters.media import FfmpegFrameConfig, FfmpegFrameExtractor
 from sourcefolio.adapters.metadata_only import MetadataOnlyCaptureAdapter
 from sourcefolio.adapters.ocr.tesseract import TesseractConfig, TesseractOcrAdapter
@@ -148,6 +150,13 @@ from sourcefolio.application.transcribe import TranscribeQuery, TranscribeRunner
 from sourcefolio.application.triage import IdeaScaffolder
 from sourcefolio.application.ui_serve import UiHttpServer
 from sourcefolio.application.ui_view import UiViewProjection, registry_view
+from sourcefolio.application.visual_note import (
+    VisualNoteQuery,
+    VisualNoteRunner,
+)
+from sourcefolio.application.visual_note import (
+    report_to_dict as visual_note_to_dict,
+)
 from sourcefolio.domain.capture import CaptureTask
 from sourcefolio.domain.common import ContractModel, Provenance, UtcDateTime
 from sourcefolio.domain.evidence import EvidenceItem
@@ -169,6 +178,7 @@ from sourcefolio.domain.source import (
     SourceKind,
     SourcePacket,
 )
+from sourcefolio.domain.visual import VisualNote
 
 
 class ArtifactManifest(ContractModel):
@@ -2341,6 +2351,7 @@ def _export_schema(args: argparse.Namespace) -> int:
         "candidate-record": Candidate,
         "registry-snapshot": RegistrySnapshot,
         "candidate-decision": CandidateDecision,
+        "visual-note": VisualNote,
     }
     schema = models[args.contract].model_json_schema()
     print(json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True))
@@ -2374,6 +2385,62 @@ def _add_ocr_arguments(command: argparse.ArgumentParser) -> None:
         "--report",
         help="write an immutable ocr-backlog-report/v1 JSON; use a new path per run",
     )
+
+
+def _visual_note(args: argparse.Namespace) -> int:
+    config = resolve_llm_config(
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
+    archive_root = Path(args.archive_dir).resolve()
+    derived_root = Path(args.derived_dir).resolve()
+    collections = tuple(args.collection or ())
+    if not collections:
+        print(
+            "no --collection given: reading frames of every video source; this can be large",
+            file=sys.stderr,
+        )
+    report = VisualNoteRunner(
+        packets=FileSystemSourcePacketRepository(archive_root),
+        artifacts=FileSystemArtifactStore(archive_root),
+        frames=FfmpegFrameExtractor(
+            FfmpegFrameConfig(
+                executable=args.ffmpeg,
+                temp_root=Path(args.temp_dir).resolve(),
+            )
+        ),
+        vision=OpenAIVisionClient(
+            OpenAIVisionConfig(
+                base_url=config.base_url,
+                api_key=config.api_key,
+                model=config.model,
+                max_tokens=args.max_tokens,
+            )
+        ),
+        notes=FileSystemVisualNoteStore(derived_root),
+        model=config.model,
+        extractions=FileSystemExtractionRepository(derived_root),
+        progress=_item_note_progress,
+    ).run(
+        VisualNoteQuery(
+            collections=collections,
+            source_ids=tuple(args.source_id or ()),
+            limit=args.limit,
+            interval_seconds=args.interval,
+            max_frames=args.max_frames,
+            concurrency=args.concurrency,
+            refresh=args.refresh,
+            dry_run=args.dry_run,
+        )
+    )
+    if report.dry_run:
+        for position, (system_prompt, user_prompt) in enumerate(report.previews, start=1):
+            print(f"PROMPT {position}", file=sys.stderr)
+            print(system_prompt, file=sys.stderr)
+            print(user_prompt, file=sys.stderr)
+    print(json.dumps(visual_note_to_dict(report), ensure_ascii=False, indent=2, sort_keys=True))
+    return 1 if report.failed else 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2448,6 +2515,28 @@ def _build_parser() -> argparse.ArgumentParser:
     item_note.add_argument("--api-key")
     item_note.add_argument("--model")
     item_note.set_defaults(handler=_item_note)
+
+    visual_note = subcommands.add_parser(
+        "visual-note",
+        help="read layout, components and typography from video frames",
+    )
+    visual_note.add_argument("--archive-dir", default="data/archive")
+    visual_note.add_argument("--derived-dir", default="data/derived")
+    visual_note.add_argument("--collection", action="append")
+    visual_note.add_argument("--source-id", action="append")
+    visual_note.add_argument("--limit", type=int)
+    visual_note.add_argument("--interval", type=float, default=5.0)
+    visual_note.add_argument("--max-frames", type=int, default=8)
+    visual_note.add_argument("--concurrency", type=int, default=2)
+    visual_note.add_argument("--refresh", action="store_true")
+    visual_note.add_argument("--dry-run", action="store_true")
+    visual_note.add_argument("--ffmpeg", default="ffmpeg")
+    visual_note.add_argument("--temp-dir", default="data/tmp/frames")
+    visual_note.add_argument("--base-url")
+    visual_note.add_argument("--api-key")
+    visual_note.add_argument("--model")
+    visual_note.add_argument("--max-tokens", type=int, default=1500)
+    visual_note.set_defaults(handler=_visual_note)
 
     inspect = subcommands.add_parser(
         "tiktok-inspect",
@@ -3171,6 +3260,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "candidate-record",
             "registry-snapshot",
             "candidate-decision",
+            "visual-note",
         ),
     )
     schema.set_defaults(handler=_export_schema)

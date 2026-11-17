@@ -1,0 +1,130 @@
+{
+  "additionalProperties": false,
+  "description": "A design reading of one video frame; text claims are grounded separately.",
+  "properties": {
+    "artifact_id": {
+      "pattern": "^art_[0-9a-f]{64}$",
+      "title": "Artifact Id",
+      "type": "string"
+    },
+    "capture_id": {
+      "pattern": "^cap_[0-9a-f]{64}$",
+      "title": "Capture Id",
+      "type": "string"
+    },
+    "components": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Components",
+      "type": "array"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "frame_seconds": {
+      "title": "Frame Seconds",
+      "type": "number"
+    },
+    "grounded": {
+      "default": true,
+      "title": "Grounded",
+      "type": "boolean"
+    },
+    "interactions": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Interactions",
+      "type": "array"
+    },
+    "layout": {
+      "default": "",
+      "title": "Layout",
+      "type": "string"
+    },
+    "limitations": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Limitations",
+      "type": "array"
+    },
+    "model": {
+      "minLength": 1,
+      "title": "Model",
+      "type": "string"
+    },
+    "palette": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Palette",
+      "type": "array"
+    },
+    "prompt_fingerprint": {
+      "title": "Prompt Fingerprint",
+      "type": "string"
+    },
+    "reusable": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Reusable",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "visual-note/v1",
+      "default": "visual-note/v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_id": {
+      "pattern": "^src_[0-9a-f]{64}$",
+      "title": "Source Id",
+      "type": "string"
+    },
+    "summary": {
+      "title": "Summary",
+      "type": "string"
+    },
+    "text_quotes": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Text Quotes",
+      "type": "array"
+    },
+    "typography": {
+      "default": "",
+      "title": "Typography",
+      "type": "string"
+    },
+    "visual_note_id": {
+      "title": "Visual Note Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "capture_id",
+    "artifact_id",
+    "frame_seconds",
+    "model",
+    "prompt_fingerprint",
+    "created_at",
+    "summary",
+    "visual_note_id"
+  ],
+  "title": "VisualNote",
+  "type": "object"
+}

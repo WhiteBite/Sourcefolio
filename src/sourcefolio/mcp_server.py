@@ -208,6 +208,55 @@ def llm_catalog(
     return _run(arguments)
 
 
+@server.tool(annotations=_annotations("Read frames", read_only=False))
+def visual_note(
+    collection: list[str] | None = None,
+    source_id: list[str] | None = None,
+    archive_dir: str = "data/archive",
+    derived_dir: str = "data/derived",
+    limit: int | None = None,
+    interval: float = 5.0,
+    max_frames: int = 8,
+    concurrency: int = 2,
+    refresh: bool = False,
+    dry_run: bool = False,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> str:
+    """Read layout, components and typography from video frames with a vision model."""
+    arguments = [
+        "visual-note",
+        "--archive-dir",
+        archive_dir,
+        "--derived-dir",
+        derived_dir,
+        "--interval",
+        str(interval),
+        "--max-frames",
+        str(max_frames),
+        "--concurrency",
+        str(concurrency),
+    ]
+    for name in collection or []:
+        arguments += ["--collection", name]
+    for identifier in source_id or []:
+        arguments += ["--source-id", identifier]
+    if limit is not None:
+        arguments += ["--limit", str(limit)]
+    if refresh:
+        arguments.append("--refresh")
+    if dry_run:
+        arguments.append("--dry-run")
+    if base_url is not None:
+        arguments += ["--base-url", base_url]
+    if api_key is not None:
+        arguments += ["--api-key", api_key]
+    if model is not None:
+        arguments += ["--model", model]
+    return _run(arguments)
+
+
 @server.tool(annotations=_annotations("Catalog repositories", read_only=False, open_world=True))
 def repo_catalog(
     collection: str,

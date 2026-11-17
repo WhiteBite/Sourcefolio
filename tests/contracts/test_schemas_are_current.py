@@ -22,6 +22,7 @@ from sourcefolio.domain.registry import (
     RegistrySnapshot,
 )
 from sourcefolio.domain.source import SourcePacket
+from sourcefolio.domain.visual import VisualNote
 
 CONTRACTS = Path(__file__).parents[2] / "contracts"
 
@@ -44,6 +45,7 @@ CONTRACTS = Path(__file__).parents[2] / "contracts"
         ("candidate-record-v1.schema.json", Candidate),
         ("registry-snapshot-v1.schema.json", RegistrySnapshot),
         ("candidate-decision-v1.schema.json", CandidateDecision),
+        ("visual-note-v1.schema.json", VisualNote),
     ],
 )
 def test_exported_schema_matches_domain_contract(
