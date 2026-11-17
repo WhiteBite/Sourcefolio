@@ -18,6 +18,7 @@ class OpenAIChatConfig:
     timeout_seconds: float = 120.0
     max_response_bytes: int = 4 * 1024**2
     temperature: float = 0.0
+    max_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if not self.base_url.strip():
@@ -30,6 +31,8 @@ class OpenAIChatConfig:
             raise ValueError("timeout must be positive")
         if self.max_response_bytes < 1:
             raise ValueError("max_response_bytes must be positive")
+        if self.max_tokens is not None and self.max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
 
 
 def _extract_content(raw: bytes) -> str:
@@ -56,16 +59,17 @@ class OpenAIChatClient:
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         url = self._config.base_url.rstrip("/") + "/chat/completions"
-        body = json.dumps(
-            {
-                "model": self._config.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": self._config.temperature,
-            }
-        ).encode("utf-8")
+        payload: dict[str, object] = {
+            "model": self._config.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": self._config.temperature,
+        }
+        if self._config.max_tokens is not None:
+            payload["max_tokens"] = self._config.max_tokens
+        body = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             url,
             data=body,

@@ -1459,6 +1459,7 @@ def _item_note(args: argparse.Namespace) -> int:
                 base_url=config.base_url,
                 api_key=config.api_key,
                 model=config.model,
+                max_tokens=args.max_tokens,
             )
         ),
         cache=FileSystemLlmCache(derived_root, namespace=ItemNoteRunner.CACHE_NAMESPACE),
@@ -1475,6 +1476,7 @@ def _item_note(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             max_ocr_kb=args.max_ocr_kb,
             concurrency=args.concurrency,
+            batch_size=args.batch_size,
         )
     )
     output: dict[str, object] = {
@@ -2433,6 +2435,8 @@ def _build_parser() -> argparse.ArgumentParser:
     item_note.add_argument("--limit", type=int)
     item_note.add_argument("--max-ocr-kb", type=int, default=20)
     item_note.add_argument("--concurrency", type=int, default=4)
+    item_note.add_argument("--batch-size", type=int, default=1)
+    item_note.add_argument("--max-tokens", type=int)
     item_note.add_argument("--refresh", action="store_true")
     item_note.add_argument("--dry-run", action="store_true")
     item_note.add_argument("--report")

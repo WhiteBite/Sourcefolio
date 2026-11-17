@@ -484,3 +484,57 @@ def test_domain_topics_strips_entity_names() -> None:
     )
 
     assert domain_topics(note) == ("agents", "llm")
+
+
+def test_item_note_batches_several_items_in_one_call(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    add_packet(tmp_path, "two")
+    source_ids = [
+        packet.source_id for packet in FileSystemSourcePacketRepository(tmp_path).iter_packets()
+    ]
+    client = FakeChatClient(raw=json.dumps([dict(GOOD, id=sid) for sid in source_ids]))
+    item_runner, cache, notes = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(batch_size=2))
+
+    assert len(client.calls) == 1
+    assert report.processed == 2
+    assert len(notes.saved) == 2
+    assert len(cache.entries) == 2
+
+    again = item_runner.run(ItemNoteQuery(batch_size=2))
+    assert again.skipped_cached == 2
+    assert len(client.calls) == 1
+
+    single = item_runner.run(ItemNoteQuery(batch_size=1, limit=1))
+    assert len(client.calls) == 2
+    assert single.processed == 1
+
+
+def test_item_note_batch_falls_back_when_object_is_missing(tmp_path: Path) -> None:
+    add_packet(tmp_path, "one")
+    add_packet(tmp_path, "two")
+    source_ids = [
+        packet.source_id for packet in FileSystemSourcePacketRepository(tmp_path).iter_packets()
+    ]
+
+    class SequenceClient:
+        def __init__(self) -> None:
+            self.responses = [
+                json.dumps([dict(GOOD, id=source_ids[0])]),
+                json.dumps(GOOD),
+            ]
+            self.calls: list[tuple[str, str]] = []
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append((system_prompt, user_prompt))
+            return self.responses[min(len(self.calls) - 1, len(self.responses) - 1)]
+
+    client = SequenceClient()
+    item_runner, _cache, notes = runner(tmp_path, client)
+
+    report = item_runner.run(ItemNoteQuery(batch_size=2))
+
+    assert len(client.calls) == 2
+    assert report.processed == 2
+    assert len(notes.saved) == 2

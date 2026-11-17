@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -57,6 +58,13 @@ SYSTEM_PROMPT = (
 )
 
 GENERATOR_VERSION = "3"
+
+BATCH_SYSTEM_PROMPT = (
+    SYSTEM_PROMPT + " You are given several items separated by '=== ITEM <id> ===' markers. "
+    "Return ONLY one JSON array with exactly one object per item, in the same order, "
+    'and each object must carry "id" copied verbatim from its marker. '
+    "Judge every item only from the text under its own marker."
+)
 _MAX_COMMENTS = 10
 _MAX_TOPICS = 6
 _MAX_SUMMARY_CHARS = 500
@@ -354,6 +362,7 @@ class ItemNoteQuery:
     dry_run: bool = False
     max_ocr_kb: int = 20
     concurrency: int = 1
+    batch_size: int = 1
 
     def __post_init__(self) -> None:
         if self.limit is not None and self.limit < 1:
@@ -362,6 +371,8 @@ class ItemNoteQuery:
             raise ValueError("max_ocr_kb must be at least 1")
         if self.concurrency < 1:
             raise ValueError("concurrency must be at least 1")
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -463,6 +474,28 @@ def build_item_prompt(packet: SourcePacket, ocr_text: str) -> str:
     return "\n".join(lines)
 
 
+def _batch_objects(text: str, source_ids: list[str]) -> dict[str, dict[str, object]]:
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    wanted = set(source_ids)
+    objects: dict[str, dict[str, object]] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        identifier = item.get("id")
+        if isinstance(identifier, str) and identifier in wanted and identifier not in objects:
+            objects[identifier] = item
+    return objects
+
+
 def item_cache_key(packet: SourcePacket, user_prompt: str, *, model: str) -> str:
     material = f"{GENERATOR_VERSION}\x00{model}\x00{user_prompt}"
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
@@ -506,7 +539,9 @@ class ItemNoteRunner:
     def run(self, query: ItemNoteQuery) -> ItemNoteReport:
         selected = self._select(query)
         total = len(selected)
-        if query.concurrency == 1 or query.dry_run or total <= 1:
+        if query.batch_size > 1 and not query.dry_run and total > 1:
+            outcomes = self._run_batches(selected, query, total)
+        elif query.concurrency == 1 or query.dry_run or total <= 1:
             outcomes = [
                 self._process(position, packet, query, total)
                 for position, packet in enumerate(selected, start=1)
@@ -532,6 +567,124 @@ class ItemNoteRunner:
             previews=tuple(previews[:_DRY_RUN_PREVIEWS]),
             results=tuple(results),
         )
+
+    def _cache_model(self, batch_size: int) -> str:
+        return self._model if batch_size == 1 else f"{self._model}#batch{batch_size}"
+
+    def _run_batches(
+        self,
+        selected: list[SourcePacket],
+        query: ItemNoteQuery,
+        total: int,
+    ) -> list[_Processed]:
+        batches = [
+            (position, selected[position - 1 : position - 1 + query.batch_size])
+            for position in range(1, total + 1, query.batch_size)
+        ]
+        if query.concurrency == 1:
+            grouped = [
+                self._process_chunk(position, chunk, query, total) for position, chunk in batches
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                futures = [
+                    pool.submit(self._process_chunk, position, chunk, query, total)
+                    for position, chunk in batches
+                ]
+                grouped = [future.result() for future in futures]
+        return [outcome for group in grouped for outcome in group]
+
+    def _process_chunk(
+        self,
+        position: int,
+        chunk: list[SourcePacket],
+        query: ItemNoteQuery,
+        total: int,
+    ) -> list[_Processed]:
+        cache_model = self._cache_model(query.batch_size)
+        outcomes: dict[int, _Processed] = {}
+        pending: list[tuple[int, SourcePacket, str, str, str]] = []
+        for offset, packet in enumerate(chunk):
+            ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
+            user_prompt = build_item_prompt(packet, ocr_text)
+            key = item_cache_key(packet, user_prompt, model=cache_model)
+            fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
+            if not query.refresh:
+                try:
+                    cached = self._cache.load(key)
+                except Exception:
+                    cached = None
+                note = self._cached_note(cached) if cached is not None else None
+                if note is not None:
+                    self._notes.save(note)
+                    self._emit(position + offset, total, "skipped")
+                    outcomes[offset] = _Processed(
+                        result=self._result(packet, "skipped_cached"),
+                        low_confidence=int(note.confidence == "low"),
+                    )
+                    continue
+            pending.append((offset, packet, user_prompt, key, fingerprint))
+        if pending:
+            batched_prompt = "\n\n".join(
+                f"=== ITEM {packet.source_id} ===\n{user_prompt}"
+                for _, packet, user_prompt, _, _ in pending
+            )
+            answer, _error = self._complete(batched_prompt, system=BATCH_SYSTEM_PROMPT)
+            objects = _batch_objects(
+                answer or "", [packet.source_id for _, packet, _, _, _ in pending]
+            )
+            for offset, packet, user_prompt, key, fingerprint in pending:
+                note = self._note_from_batch(
+                    objects.get(packet.source_id),
+                    packet=packet,
+                    user_prompt=user_prompt,
+                    fingerprint=fingerprint,
+                )
+                if note is None:
+                    outcomes[offset] = self._process(position + offset, packet, query, total)
+                    continue
+                self._cache.save(key, note.to_payload())
+                self._notes.save(note)
+                self._emit(position + offset, total, "processed")
+                outcomes[offset] = _Processed(
+                    result=self._result(packet, "processed"),
+                    low_confidence=int(note.confidence == "low"),
+                )
+        return [outcomes[offset] for offset in sorted(outcomes)]
+
+    def _note_from_batch(
+        self,
+        candidate: object,
+        *,
+        packet: SourcePacket,
+        user_prompt: str,
+        fingerprint: str,
+    ) -> ItemNote | None:
+        if not isinstance(candidate, dict):
+            return None
+        try:
+            needs_media, extra_limitations = self._media_flags(packet)
+            return ItemNote.from_text(
+                json.dumps(candidate, ensure_ascii=False),
+                source_id=packet.source_id,
+                capture_id=packet.capture_id,
+                model=self._model,
+                prompt_fingerprint=fingerprint,
+                evidence_material=user_prompt,
+                clock=self._clock,
+                self_url=packet.source.canonical_url,
+                needs_media=needs_media,
+                extra_limitations=extra_limitations,
+            )
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _cached_note(payload: Mapping[str, JsonValue]) -> ItemNote | None:
+        try:
+            return ItemNote.from_payload(payload)
+        except (KeyError, ValueError):
+            return None
 
     def _process(
         self,
@@ -614,11 +767,13 @@ class ItemNoteRunner:
             return True, ("media present but not transcribed",)
         return False, ()
 
-    def _complete(self, user_prompt: str) -> tuple[str | None, str | None]:
+    def _complete(
+        self, user_prompt: str, *, system: str = SYSTEM_PROMPT
+    ) -> tuple[str | None, str | None]:
         error: str | None = None
         for attempt in range(_MAX_ATTEMPTS):
             try:
-                return self._client.complete(SYSTEM_PROMPT, user_prompt), None
+                return self._client.complete(system, user_prompt), None
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
                 if attempt + 1 < _MAX_ATTEMPTS:
