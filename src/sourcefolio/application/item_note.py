@@ -393,6 +393,20 @@ class ItemNoteReport:
     results: tuple[ItemNoteItemResult, ...]
 
 
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+
+
+def domain_topics(note: ItemNote) -> tuple[str, ...]:
+    entity_slugs = {
+        slug
+        for entity in note.entities
+        for slug in {_slug(entity), *(_slug(part) for part in re.split(r"[\/ ]+", entity))}
+        if slug
+    }
+    return tuple(topic for topic in note.topics if topic not in entity_slugs)
+
+
 def note_prompt_block(note: ItemNote) -> str:
     parts = [f"Summary: {note.summary}"]
     if note.value:

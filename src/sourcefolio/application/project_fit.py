@@ -5,6 +5,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -272,6 +273,7 @@ def _index_payload(
 @dataclass(frozen=True)
 class ProjectFitQuery:
     collections: tuple[str, ...] = ()
+    concurrency: int = 1
     limit: int | None = None
     refresh: bool = False
     dry_run: bool = False
@@ -622,7 +624,10 @@ class ProjectFitRunner:
         results: list[ProjectFitItemResult] = []
         previews: list[tuple[str, str]] = []
         total = len(selected)
-        for position, packet in enumerate(selected, start=1):
+
+        def work(
+            packet: SourcePacket,
+        ) -> tuple[SourcePacket, str, ProjectFitResult | None, str | None]:
             ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
             user_prompt = _build_user_prompt(
                 packet,
@@ -631,35 +636,44 @@ class ProjectFitRunner:
                 self._note_text(packet.capture_id),
             )
             key = _cache_key(packet, user_prompt, model=self._model)
-            cached = None
             if not query.refresh:
                 try:
                     cached = self._cache.load(key)
                 except Exception:
                     cached = None
-            if cached is not None:
-                result = ProjectFitResult.from_payload(cached)
-                entries[packet.source_id] = self._entry(
-                    packet, result, existing.get(packet.source_id)
-                )
-                results.append(self._result(packet, "skipped_cached"))
-                self._emit_progress(position, total, "skipped")
-                continue
+                if cached is not None:
+                    return packet, "skipped_cached", ProjectFitResult.from_payload(cached), None
             if query.dry_run:
-                if len(previews) < _DRY_RUN_PREVIEWS:
-                    previews.append((SYSTEM_PROMPT, user_prompt))
-                results.append(self._result(packet, "processed"))
-                self._emit_progress(position, total, "processed")
-                continue
+                return packet, "preview", None, user_prompt
             fit, error = self._complete(user_prompt)
             if fit is None:
-                results.append(self._result(packet, "failed", error=error))
-                self._emit_progress(position, total, "failed")
-                continue
+                return packet, "failed", None, error
             self._cache.save(key, fit.to_payload())
-            entries[packet.source_id] = self._entry(packet, fit, existing.get(packet.source_id))
-            results.append(self._result(packet, "processed"))
-            self._emit_progress(position, total, "processed")
+            return packet, "processed", fit, None
+
+        if query.concurrency == 1 or query.dry_run or len(selected) <= 1:
+            outcomes = [work(packet) for packet in selected]
+        else:
+            with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                futures = [pool.submit(work, packet) for packet in selected]
+                outcomes = [future.result() for future in futures]
+        for position, (packet, status, fit, detail) in enumerate(outcomes, start=1):
+            if status == "skipped_cached" and fit is not None:
+                entries[packet.source_id] = self._entry(packet, fit, existing.get(packet.source_id))
+                results.append(self._result(packet, "skipped_cached"))
+                self._emit_progress(position, total, "skipped")
+            elif status == "preview":
+                if detail is not None and len(previews) < _DRY_RUN_PREVIEWS:
+                    previews.append((SYSTEM_PROMPT, detail))
+                results.append(self._result(packet, "processed"))
+                self._emit_progress(position, total, "processed")
+            elif status == "failed":
+                results.append(self._result(packet, "failed", error=detail))
+                self._emit_progress(position, total, "failed")
+            elif fit is not None:
+                entries[packet.source_id] = self._entry(packet, fit, existing.get(packet.source_id))
+                results.append(self._result(packet, "processed"))
+                self._emit_progress(position, total, "processed")
 
         if not query.dry_run:
             self._index.save(_index_payload(entries, project_slugs(self._projects)))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -82,6 +83,7 @@ class RegistryExtractQuery:
     refresh: bool = False
     new_only: bool = False
     dry_run: bool = False
+    concurrency: int = 1
 
 
 @dataclass(frozen=True)
@@ -479,27 +481,37 @@ class RegistryExtractor:
                 item = _item(packet, project.id, "skipped", None)
                 results.append(item)
                 self._emit_progress(position, total, item)
-        for packet in selected:
-            texts = self._texts(packet, query)
-            for project in projects:
-                position += 1
-                outcome = self._process(
-                    packet=packet,
-                    project=project,
-                    texts=texts,
-                    pre_rank=pre_ranks[packet.capture_id],
-                    query=query,
-                    previews=previews,
-                    routed=routed,
-                )
-                results.append(outcome.item)
-                if outcome.preview is not None:
-                    previews.append(outcome.preview)
-                mentions_total += outcome.mentions
-                dropped_total += outcome.dropped
-                if outcome.item.verdict is not None:
-                    verdicts[outcome.item.verdict] += 1
-                self._emit_progress(position, total, outcome.item)
+        texts_by_capture = {packet.capture_id: self._texts(packet, query) for packet in selected}
+        tasks = [(packet, project) for packet in selected for project in projects]
+
+        def work(task: tuple[SourcePacket, Project]) -> _Outcome:
+            packet, project = task
+            return self._process(
+                packet=packet,
+                project=project,
+                texts=texts_by_capture[packet.capture_id],
+                pre_rank=pre_ranks[packet.capture_id],
+                query=query,
+                previews=[],
+                routed=routed,
+            )
+
+        if query.concurrency == 1 or query.dry_run or len(tasks) <= 1:
+            outcomes = [work(task) for task in tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                futures = [pool.submit(work, task) for task in tasks]
+                outcomes = [future.result() for future in futures]
+        for outcome in outcomes:
+            position += 1
+            results.append(outcome.item)
+            if outcome.preview is not None and len(previews) < 2:
+                previews.append(outcome.preview)
+            mentions_total += outcome.mentions
+            dropped_total += outcome.dropped
+            if outcome.item.verdict is not None:
+                verdicts[outcome.item.verdict] += 1
+            self._emit_progress(position, total, outcome.item)
         return RegistryExtractReport(
             projects=tuple(project.id for project in projects),
             model=self._model,

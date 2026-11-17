@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from pydantic import JsonValue
 
 from sourcefolio.application.extraction_ports import ExtractionRepository
-from sourcefolio.application.item_note import ItemNote, ItemNoteStore
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore, domain_topics
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.markdown import (
     escape,
@@ -132,7 +132,7 @@ class SourceCardProjection:
             ]
             author = saved_str(saved, "author") or "—"
             about = (note.summary if note is not None else "") or _card_title(packet)
-            topics = ", ".join(note.topics) if note is not None else ""
+            topics = ", ".join(domain_topics(note)) if note is not None else ""
             link = f"[[{packet.capture_id}|{escape(about[:60])}]]"
             lines.append(
                 f"| {escape(date, table=True)} | {escape(author, table=True)} | "
@@ -186,7 +186,7 @@ class SourceCardProjection:
                 "has_derived_text": any(bool(record.text.strip()) for record in records),
                 "item_kind": note.kind if note is not None else None,
                 "item_confidence": note.confidence if note is not None else None,
-                "item_topics": list(note.topics) if note is not None else None,
+                "item_topics": list(domain_topics(note)) if note is not None else None,
                 "item_evidence": (note.evidence or None) if note is not None else None,
                 "item_repositories": list(note.repositories) if note is not None else None,
             },

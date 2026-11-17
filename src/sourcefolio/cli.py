@@ -1671,6 +1671,7 @@ def _project_fit(args: argparse.Namespace) -> int:
             refresh=args.refresh,
             dry_run=args.dry_run,
             max_ocr_kb=args.max_ocr_kb,
+            concurrency=args.concurrency,
         )
     )
     note_paths: list[str] = []
@@ -1756,6 +1757,7 @@ def _registry_extract(args: argparse.Namespace) -> int:
             refresh=args.refresh,
             new_only=args.new,
             dry_run=args.dry_run,
+            concurrency=args.concurrency,
         )
     )
     if report.dry_run:
@@ -1951,6 +1953,7 @@ def _refresh(args: argparse.Namespace) -> int:
                     max_ocr_kb=args.max_ocr_kb,
                     refresh=args.refresh,
                     dry_run=args.dry_run,
+                    concurrency=4,
                 ),
             )
         )
@@ -1976,6 +1979,7 @@ def _refresh(args: argparse.Namespace) -> int:
                     refresh=args.refresh,
                     report=None,
                     dry_run=args.dry_run,
+                    concurrency=4,
                 ),
             )
         )
@@ -2878,6 +2882,7 @@ def _build_parser() -> argparse.ArgumentParser:
     project_fit.add_argument("--derived-dir", default="data/derived")
     project_fit.add_argument("--vault", default="data/vault")
     project_fit.add_argument("--limit", type=int, help="process at most N captures")
+    project_fit.add_argument("--concurrency", type=int, default=1)
     project_fit.add_argument(
         "--max-ocr-kb",
         type=int,
@@ -2935,6 +2940,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--report",
         help="write an immutable JSON report; use a new path per run",
     )
+    registry_extract.add_argument("--concurrency", type=int, default=1)
     registry_extract.add_argument("--dry-run", action="store_true", help="report without writing")
     registry_extract.add_argument("--base-url")
     registry_extract.add_argument("--api-key")

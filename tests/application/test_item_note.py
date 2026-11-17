@@ -20,6 +20,7 @@ from sourcefolio.application.item_note import (
     ItemNoteQuery,
     ItemNoteRunner,
     build_item_prompt,
+    domain_topics,
     extract_links,
 )
 from sourcefolio.domain.common import ActorKind, Provenance
@@ -465,3 +466,21 @@ def test_build_item_prompt_includes_ocr_text(tmp_path: Path) -> None:
     assert "Description: описание" in prompt
     assert "OCR text:" in prompt
     assert "OCR строка" in prompt
+
+
+def test_domain_topics_strips_entity_names() -> None:
+    note = ItemNote(
+        source_id="src_one",
+        capture_id="cap_one",
+        model="test-model",
+        prompt_fingerprint="fp",
+        created_at=NOW,
+        summary="s",
+        value="",
+        topics=("agents", "agent-desktop", "vercel", "llm"),
+        entities=("agent-desktop", "Vercel Labs", "Claude Code"),
+        kind="tool",
+        confidence="high",
+    )
+
+    assert domain_topics(note) == ("agents", "llm")

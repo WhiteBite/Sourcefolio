@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from sourcefolio.application.item_note import ItemNote, ItemNoteStore, normalize_topic
+from sourcefolio.application.item_note import (
+    ItemNote,
+    ItemNoteStore,
+    domain_topics,
+    normalize_topic,
+)
 from sourcefolio.application.markdown import (
     card_link_ids,
     escape,
@@ -33,7 +38,7 @@ class TagIndexProjection:
         notes = self._notes.iter_all()
         by_topic: dict[str, list[ItemNote]] = defaultdict(list)
         for note in notes:
-            for topic in sorted({normalize_topic(item) for item in note.topics}):
+            for topic in sorted({normalize_topic(item) for item in domain_topics(note)}):
                 by_topic[topic].append(note)
         documents = [self._index(by_topic, total=len(notes))]
         documents.extend(

@@ -11,7 +11,7 @@ from pydantic import JsonValue
 from sourcefolio.application.entity_extraction import find_hashtags
 from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.frontmatter import note_body, parse_frontmatter
-from sourcefolio.application.item_note import ItemNote, ItemNoteStore
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore, domain_topics
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.ports import ArtifactLocator, SourcePacketRepository
 from sourcefolio.application.projection_ports import HumanNoteReader, ProjectionStore
@@ -25,6 +25,8 @@ _SCHEMA_VERSION = "sourcefolio-ui/v1"
 _GENERATOR_VERSION = "5"
 _MAX_TITLE_CHARS = 80
 _NOTE_PREVIEW_CHARS = 120
+_MAX_EXCERPTS = 3
+_EXCERPT_CHARS = 200
 _MEDIA_NOT_REQUESTED = "media capture was not requested"
 _NOTE_HEADING = "## Заметки"
 _HASHTAG_TOKEN = re.compile(r"(?<!\w)#\w+", re.UNICODE)
@@ -65,6 +67,9 @@ def _derived_view(records: tuple[ExtractionRecord, ...]) -> dict[str, object]:
         kinds.add(kind)
         if record.text.strip():
             has_text = True
+        if len(excerpts) >= _MAX_EXCERPTS:
+            continue
+        text = " ".join(record.excerpt.split())[:_EXCERPT_CHARS]
         excerpts.append(
             {
                 "kind": kind,
@@ -73,7 +78,8 @@ def _derived_view(records: tuple[ExtractionRecord, ...]) -> dict[str, object]:
                     f"{record.request.extractor.actor_id}/"
                     f"{record.request.extractor.version or 'unknown'}"
                 ),
-                "text": record.excerpt,
+                "text": text,
+                "truncated": len(excerpts) == _MAX_EXCERPTS and len(records) > _MAX_EXCERPTS,
             }
         )
     return {
@@ -353,7 +359,7 @@ class UiViewProjection:
             "annotation": dict(annotation),
             "summary": note.summary if note is not None else None,
             "value": note.value if note is not None else None,
-            "topics": list(note.topics) if note is not None else [],
+            "topics": list(domain_topics(note)) if note is not None else [],
             "item_kind": note.kind if note is not None else None,
             "item_confidence": note.confidence if note is not None else None,
             "note_evidence": note.evidence if note is not None else None,
