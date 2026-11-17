@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 from sourcefolio.application.archive_capture import ArchiveCapture
@@ -19,6 +21,7 @@ from sourcefolio.domain.common import ActorKind, Provenance
 from sourcefolio.domain.source import (
     ArtifactRole,
     CaptureId,
+    CaptureStatus,
     SourceId,
     SourceKind,
     SourcePacket,
@@ -86,6 +89,7 @@ class CoverBackfillRunner:
         videos: CaptureAdapter,
         slideshows: CaptureAdapter,
         concurrency: int = 2,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
@@ -95,6 +99,7 @@ class CoverBackfillRunner:
         self._videos = videos
         self._slideshows = slideshows
         self._concurrency = concurrency
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     async def run(self, query: CoverBackfillQuery) -> CoverBackfillReport:
         selected = self._select(query)
@@ -135,16 +140,19 @@ class CoverBackfillRunner:
         packet: SourcePacket,
         query: CoverBackfillQuery,
     ) -> CoverBackfillItemResult:
-        if (
-            query.skip_existing
-            and not query.full_media
-            and any(artifact.role == ArtifactRole.ORIGINAL_IMAGE for artifact in packet.artifacts)
+        wanted_role = (
+            ArtifactRole.ORIGINAL_VIDEO
+            if query.full_media and packet.source.kind == SourceKind.VIDEO
+            else ArtifactRole.ORIGINAL_IMAGE
+        )
+        if query.skip_existing and any(
+            artifact.role == wanted_role for artifact in packet.artifacts
         ):
             return CoverBackfillItemResult(
                 source_id=packet.source_id,
                 capture_id=None,
                 status="skipped",
-                reason="cover already present",
+                reason="media already present" if query.full_media else "cover already present",
             )
         adapter = self._videos if packet.source.kind == SourceKind.VIDEO else self._slideshows
         task = CaptureTask.create(
@@ -178,7 +186,10 @@ class CoverBackfillRunner:
                     if artifact.role == ArtifactRole.ORIGINAL_IMAGE
                 )
             )
-            return await self._archive_extras(packet, extras, full_media=query.full_media)
+            captured_at = self._clock() if query.full_media else packet.captured_at
+            return await self._archive_extras(
+                packet, extras, full_media=query.full_media, captured_at=captured_at
+            )
         finally:
             result.close()
 
@@ -188,6 +199,7 @@ class CoverBackfillRunner:
         extras: tuple[ArtifactPayload, ...],
         *,
         full_media: bool,
+        captured_at: datetime | None = None,
     ) -> CoverBackfillItemResult:
         if not extras:
             return CoverBackfillItemResult(
@@ -217,6 +229,7 @@ class CoverBackfillRunner:
         packet: SourcePacket,
         extras: tuple[ArtifactPayload, ...],
         full_media: bool,
+        captured_at: datetime | None = None,
     ) -> ArchiveCaptureResult:
         opened = []
         payloads: list[ArtifactPayload] = []
@@ -238,6 +251,18 @@ class CoverBackfillRunner:
                     extra.stream.close()
                     continue
                 payloads.append(extra)
+            limitations = tuple(
+                item
+                for item in packet.limitations
+                if not (full_media and item == _MEDIA_NOT_REQUESTED)
+            )
+            status = packet.status
+            if (
+                full_media
+                and not limitations
+                and any(extra.role == ArtifactRole.ORIGINAL_VIDEO for extra in extras)
+            ):
+                status = CaptureStatus.COMPLETE
             metadata = dict(packet.metadata)
             metadata["cover_backfill"] = {"from_capture_id": packet.capture_id}
             if full_media:
@@ -245,17 +270,13 @@ class CoverBackfillRunner:
             return self._archive.handle(
                 ArchiveCaptureCommand(
                     source=packet.source,
-                    captured_at=packet.captured_at,
+                    captured_at=captured_at or packet.captured_at,
                     collector=_COLLECTOR,
                     artifacts=tuple(payloads),
-                    status=packet.status,
                     title=packet.title,
                     collections=packet.collections,
-                    limitations=tuple(
-                        item
-                        for item in packet.limitations
-                        if not (full_media and item == _MEDIA_NOT_REQUESTED)
-                    ),
+                    limitations=limitations,
+                    status=status,
                     metadata=metadata,
                 )
             )
