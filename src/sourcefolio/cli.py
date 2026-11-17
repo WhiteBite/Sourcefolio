@@ -1131,6 +1131,31 @@ def _render_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _newest_mtime(root: Path, pattern: str) -> float:
+    newest = 0.0
+    try:
+        for path in root.glob(pattern):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return newest
+    return newest
+
+
+def _ui_data_stamp(vault_root: Path, derived_root: Path) -> Callable[[], object]:
+    def stamp() -> object:
+        return (
+            _newest_mtime(vault_root / "ideas", "*.md"),
+            _newest_mtime(vault_root / "candidates", "*.md"),
+            _newest_mtime(derived_root / "item-notes", "*/*.json"),
+            _newest_mtime(derived_root / "registry", "latest.json"),
+        )
+
+    return stamp
+
+
 def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
     archive_root = Path(args.archive_dir).resolve()
     derived_root = Path(args.derived_dir).resolve()
@@ -1165,6 +1190,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         ),
         host=args.host,
         port=args.port,
+        stamp=_ui_data_stamp(vault_root, derived_root),
     )
 
 

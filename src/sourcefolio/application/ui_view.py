@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 
 from pydantic import JsonValue
@@ -11,7 +11,7 @@ from pydantic import JsonValue
 from sourcefolio.application.entity_extraction import find_hashtags
 from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.frontmatter import note_body, parse_frontmatter
-from sourcefolio.application.item_note import ItemNoteStore
+from sourcefolio.application.item_note import ItemNote, ItemNoteStore
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.ports import ArtifactLocator, SourcePacketRepository
 from sourcefolio.application.projection_ports import HumanNoteReader, ProjectionStore
@@ -279,8 +279,8 @@ class UiViewProjection:
         items = payload["items"]
         return len(items) if isinstance(items, list) else 0
 
-    def render(self) -> GeneratedDocument:
-        return self._render_document(self._build_payload())
+    def render(self, packets: Iterable[SourcePacket] | None = None) -> GeneratedDocument:
+        return self._render_document(self._build_payload(packets))
 
     def _render_document(self, payload: dict[str, object]) -> GeneratedDocument:
         return GeneratedDocument(path="index.html", content=_render_html(payload))
@@ -302,6 +302,7 @@ class UiViewProjection:
         packet: SourcePacket,
         records: tuple[ExtractionRecord, ...],
         annotation: Mapping[str, str | None],
+        note: ItemNote | None,
     ) -> dict[str, object]:
         saved = saved_index(packet)
         description = saved_str(saved, "desc")
@@ -313,11 +314,6 @@ class UiViewProjection:
         snippet = _snippet_for(display_title, description)
         if snippet is not None and _is_hashtag_only(snippet):
             snippet = None
-        note = (
-            self._item_notes.for_capture(packet.capture_id)
-            if self._item_notes is not None
-            else None
-        )
         artifacts = [
             _artifact_view(artifact, self._artifacts, self._uri_prefix)
             for artifact in packet.artifacts
@@ -368,8 +364,12 @@ class UiViewProjection:
             "described": note is not None,
         }
 
-    def _build_payload(self) -> dict[str, object]:
-        latest = latest_capture_per_source(self._packets.iter_packets())
+    def _build_payload(
+        self, source_packets: Iterable[SourcePacket] | None = None
+    ) -> dict[str, object]:
+        latest = latest_capture_per_source(
+            source_packets if source_packets is not None else self._packets.iter_packets()
+        )
         packets = sorted(
             latest.values(),
             key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id),
@@ -377,6 +377,11 @@ class UiViewProjection:
         if self._limit is not None:
             packets = packets[: self._limit]
         annotations = self._build_annotations()
+        notes = (
+            {note.capture_id: note for note in self._item_notes.iter_all()}
+            if self._item_notes is not None
+            else {}
+        )
         items: list[dict[str, object]] = []
         status_counts: Counter[str] = Counter()
         collection_counts: Counter[str] = Counter()
@@ -387,7 +392,7 @@ class UiViewProjection:
                 else ()
             )
             annotation = annotations.get(packet.source_id, _EMPTY_ANNOTATION)
-            items.append(self._item_view(packet, records, annotation))
+            items.append(self._item_view(packet, records, annotation, notes.get(packet.capture_id)))
             status_counts[packet.status.value] += 1
             for collection in packet.collections:
                 collection_counts[collection.name] += 1

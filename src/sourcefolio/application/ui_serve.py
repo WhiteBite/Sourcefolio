@@ -38,6 +38,8 @@ _CONTENT_TYPES = {
     "video/webm": "video/webm",
 }
 
+_UNSET = object()
+
 
 class _Context:
     def __init__(
@@ -52,6 +54,7 @@ class _Context:
         packets_repository: SourcePacketRepository | None = None,
         min_refresh_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        stamp: Callable[[], object] | None = None,
     ) -> None:
         self.projection = projection
         self.artifacts = artifacts
@@ -67,6 +70,9 @@ class _Context:
         }
         self._min_refresh_interval = min_refresh_interval
         self._clock = clock
+        self._stamp = stamp or (lambda: None)
+        self._document: bytes | None = None
+        self._document_stamp: object = _UNSET
         self._last_refresh: float | None = None
         self._throttle_lock = threading.Lock()
         self.render_lock = threading.Lock()
@@ -96,6 +102,22 @@ class _Context:
         with self.render_lock:
             self.packets = dict(packets)
             self.media_types = media_types
+
+    def document(self) -> bytes:
+        with self.render_lock:
+            stamp = (
+                self._stamp(),
+                tuple(
+                    sorted(
+                        (source_id, packet.capture_id) for source_id, packet in self.packets.items()
+                    )
+                ),
+            )
+            if self._document is None or stamp != self._document_stamp:
+                document = self.projection.render(self.packets.values())
+                self._document = document.content.encode()
+                self._document_stamp = stamp
+            return self._document
 
 
 def _parse_range(header: str | None, size: int) -> tuple[int, int, bool] | None:
@@ -134,9 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._context.refresh_packets()
-            with self._context.render_lock:
-                document = self._context.projection.render()
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", document.content.encode())
+            self._send(HTTPStatus.OK, "text/html; charset=utf-8", self._context.document())
             return
         if path == "/api/registry":
             self._send_registry()
@@ -420,6 +440,7 @@ class UiHttpServer:
         port: int = 8765,
         min_refresh_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        stamp: Callable[[], object] | None = None,
     ) -> None:
         self._context = _Context(
             projection=projection,
@@ -431,6 +452,7 @@ class UiHttpServer:
             packets_repository=packets_repository,
             min_refresh_interval=min_refresh_interval,
             clock=clock,
+            stamp=stamp,
         )
         self._server = _UiHttpServer((host, port), self._context)
 

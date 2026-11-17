@@ -122,9 +122,7 @@ class FakeNoteStore:
         raise AssertionError("ui must not write notes")
 
     def for_capture(self, capture_id: str) -> ItemNote | None:
-        if self._note is not None and self._note.capture_id == capture_id:
-            return self._note
-        return None
+        raise AssertionError("ui must not look up item notes per capture")
 
     def iter_all(self) -> tuple[ItemNote, ...]:
         return () if self._note is None else (self._note,)
