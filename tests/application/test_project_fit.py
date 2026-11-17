@@ -673,3 +673,68 @@ def test_project_fit_prompt_without_note_has_no_block(tmp_path: Path) -> None:
     runner(tmp_path, client).run(ProjectFitQuery(collections=("Нейронки",)))
 
     assert "Structured note" not in client.prompts[0]
+
+
+class BatchChatClient:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.systems: list[str] = []
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        raise NotImplementedError
+
+
+def _fit_runner(root: Path, client: BatchChatClient) -> ProjectFitRunner:
+    return ProjectFitRunner(
+        packets=FileSystemSourcePacketRepository(root),
+        client=client,
+        cache=FileSystemLlmCache(root / "derived", namespace=ProjectFitRunner.CACHE_NAMESPACE),
+        index=FileSystemProjectFitIndex(root / "derived"),
+        model="test-model",
+        projects=PROJECTS,
+        clock=lambda: NOW,
+    )
+
+
+def test_project_fit_batches_several_items_in_one_call(tmp_path: Path) -> None:
+    first = add_packet(tmp_path, "one", desc="midas trading bot")
+    second = add_packet(tmp_path, "two", desc="mafiin party game")
+
+    class BatchClient(BatchChatClient):
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls += 1
+            self.systems.append(system_prompt)
+            return json.dumps(
+                [
+                    dict(MATCH_MIDAS, id=first.source_id),
+                    dict(MATCH_MAFIIN, id=second.source_id),
+                ]
+            )
+
+    client = BatchClient()
+    report = _fit_runner(tmp_path, client).run(ProjectFitQuery(batch_size=2))
+
+    assert client.calls == 1
+    assert "=== ITEM" in client.systems[0]
+    assert report.processed == 2
+    assert report.failed == 0
+    assert dict(report.per_project) == {"midas": 1, "mafiin": 1}
+
+
+def test_project_fit_batch_falls_back_when_object_is_missing(tmp_path: Path) -> None:
+    first = add_packet(tmp_path, "one", desc="midas trading bot")
+    add_packet(tmp_path, "two", desc="mafiin party game")
+
+    class BatchClient(BatchChatClient):
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                return json.dumps([dict(MATCH_MIDAS, id=first.source_id)])
+            return json.dumps({"relevant": True, "summary": "single", "matches": []})
+
+    client = BatchClient()
+    report = _fit_runner(tmp_path, client).run(ProjectFitQuery(batch_size=2))
+
+    assert client.calls == 2
+    assert report.processed == 2
+    assert report.failed == 0

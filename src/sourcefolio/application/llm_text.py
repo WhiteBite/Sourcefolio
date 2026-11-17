@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import Any
 
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
@@ -65,3 +66,37 @@ def build_source_prompt(packet: SourcePacket) -> str:
             if text:
                 lines.append(f"- {text}")
     return "\n".join(lines)
+
+
+BATCH_PROMPT_SUFFIX = (
+    " You are given several items separated by '=== ITEM <id> ===' markers. "
+    "Return ONLY one JSON array with exactly one object per item, in the same order, "
+    'and each object must carry "id" copied verbatim from its marker. '
+    "Judge every item only from the text under its own marker."
+)
+
+
+def batch_marker(identifier: str) -> str:
+    return f"=== ITEM {identifier} ==="
+
+
+def extract_json_objects_by_id(text: str, identifiers: Iterable[str]) -> dict[str, dict[str, Any]]:
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    wanted = set(identifiers)
+    objects: dict[str, dict[str, Any]] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        identifier = item.get("id")
+        if isinstance(identifier, str) and identifier in wanted and identifier not in objects:
+            objects[identifier] = item
+    return objects

@@ -15,7 +15,12 @@ from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.item_note import ItemNoteStore, note_prompt_block
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
-from sourcefolio.application.llm_text import extract_json_object
+from sourcefolio.application.llm_text import (
+    BATCH_PROMPT_SUFFIX,
+    batch_marker,
+    extract_json_object,
+    extract_json_objects_by_id,
+)
 from sourcefolio.application.ports import ArtifactStore, SourcePacketRepository
 from sourcefolio.application.project_fit import Project
 from sourcefolio.application.registry_ports import RegistryRouteStore
@@ -57,6 +62,8 @@ SYSTEM_PROMPT = (
     "- Never invent facts that are absent from the item."
 )
 
+BATCH_SYSTEM_PROMPT = SYSTEM_PROMPT + BATCH_PROMPT_SUFFIX
+
 _MAX_ATTEMPTS = 5
 _MAX_MENTIONS = 3
 _MIN_QUOTE = 8
@@ -84,6 +91,11 @@ class RegistryExtractQuery:
     new_only: bool = False
     dry_run: bool = False
     concurrency: int = 1
+    batch_size: int = 1
+
+    def __post_init__(self) -> None:
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -119,6 +131,17 @@ class _FieldTexts:
     ocr: tuple[tuple[str, str], ...]
     caption: tuple[tuple[str, str], ...]
     note: str = ""
+
+
+@dataclass(frozen=True)
+class _Pending:
+    packet: SourcePacket
+    project: Project
+    texts: _FieldTexts
+    pre_rank: int
+    user_prompt: str
+    prompt_fingerprint: str
+    cache_key: str
 
 
 @dataclass(frozen=True)
@@ -496,12 +519,43 @@ class RegistryExtractor:
                 routed=routed,
             )
 
-        if query.concurrency == 1 or query.dry_run or len(tasks) <= 1:
+        if query.batch_size > 1 and not query.dry_run and len(tasks) > 1:
+            chunks = [
+                tasks[index : index + query.batch_size]
+                for index in range(0, len(tasks), query.batch_size)
+            ]
+            if query.concurrency == 1 or len(chunks) <= 1:
+                grouped = [
+                    self._process_batch(
+                        chunk,
+                        texts_by_capture=texts_by_capture,
+                        pre_ranks=pre_ranks,
+                        query=query,
+                        routed=routed,
+                    )
+                    for chunk in chunks
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                    futures = [
+                        pool.submit(
+                            self._process_batch,
+                            chunk,
+                            texts_by_capture=texts_by_capture,
+                            pre_ranks=pre_ranks,
+                            query=query,
+                            routed=routed,
+                        )
+                        for chunk in chunks
+                    ]
+                    grouped = [future.result() for future in futures]
+            outcomes = [outcome for group in grouped for outcome in group]
+        elif query.concurrency == 1 or query.dry_run or len(tasks) <= 1:
             outcomes = [work(task) for task in tasks]
         else:
             with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
-                futures = [pool.submit(work, task) for task in tasks]
-                outcomes = [future.result() for future in futures]
+                single_futures = [pool.submit(work, task) for task in tasks]
+                outcomes = [future.result() for future in single_futures]
         for outcome in outcomes:
             position += 1
             results.append(outcome.item)
@@ -538,15 +592,38 @@ class RegistryExtractor:
         previews: list[tuple[str, str]],
         routed: set[tuple[str, str, str]],
     ) -> _Outcome:
-        if (
-            query.new_only
-            and (
-                packet.source_id,
-                packet.capture_id,
-                project.id,
+        prepared = self._prepare(
+            packet=packet,
+            project=project,
+            texts=texts,
+            pre_rank=pre_rank,
+            query=query,
+            previews=previews,
+            routed=routed,
+            cache_model=self._cache_model(query.batch_size),
+        )
+        if isinstance(prepared, _Outcome):
+            return prepared
+        payload, error = self._complete(prepared.user_prompt)
+        if payload is None:
+            return _Outcome(
+                item=_item(prepared.packet, prepared.project.id, "failed", None, error=error)
             )
-            in routed
-        ):
+        return self._finish(prepared, payload)
+
+    def _prepare(
+        self,
+        *,
+        packet: SourcePacket,
+        project: Project,
+        texts: _FieldTexts,
+        pre_rank: int,
+        query: RegistryExtractQuery,
+        previews: list[tuple[str, str]],
+        routed: set[tuple[str, str, str]],
+        cache_model: str,
+    ) -> _Outcome | _Pending:
+        if query.new_only and (packet.source_id, packet.capture_id, project.id) in routed:
             return _Outcome(item=_item(packet, project.id, "skipped", None))
         user_prompt = _build_user_prompt(packet, project, texts)
         prompt_fingerprint = _fingerprint(self._model, user_prompt)
@@ -580,7 +657,8 @@ class RegistryExtractor:
             return _Outcome(
                 item=_item(packet, project.id, "processed", RouteVerdict.INSUFFICIENT_SIGNAL)
             )
-        cache_key = f"{packet.capture_id}__{project.id}__{prompt_fingerprint}"
+        suffix = "" if cache_model == self._model else f"#{cache_model}"
+        cache_key = f"{packet.capture_id}__{project.id}__{prompt_fingerprint}{suffix}"
         payload: Mapping[str, JsonValue] | None = None
         if not query.refresh:
             try:
@@ -605,34 +683,118 @@ class RegistryExtractor:
                 item=_item(packet, project.id, "processed", None),
                 preview=preview,
             )
-        model_payload, error = self._complete(user_prompt)
-        if model_payload is None:
-            return _Outcome(item=_item(packet, project.id, "failed", None, error=error))
-        try:
-            verdict, reason, mentions, dropped = _interpret(model_payload, texts, packet)
-        except _InvalidModelResponse as exc:
-            return _Outcome(item=_item(packet, project.id, "failed", None, error=str(exc)))
-        route = self._route(
+        return _Pending(
             packet=packet,
-            project_id=project.id,
+            project=project,
+            texts=texts,
+            pre_rank=pre_rank,
+            user_prompt=user_prompt,
             prompt_fingerprint=prompt_fingerprint,
+            cache_key=cache_key,
+        )
+
+    def _finish(self, pending: _Pending, payload: Mapping[str, JsonValue]) -> _Outcome:
+        try:
+            verdict, reason, mentions, dropped = _interpret(payload, pending.texts, pending.packet)
+        except _InvalidModelResponse as exc:
+            return _Outcome(
+                item=_item(pending.packet, pending.project.id, "failed", None, error=str(exc))
+            )
+        route = self._route(
+            packet=pending.packet,
+            project_id=pending.project.id,
+            prompt_fingerprint=pending.prompt_fingerprint,
             verdict=verdict,
             reason=reason,
             mentions=mentions,
-            pre_rank=pre_rank,
+            pre_rank=pending.pre_rank,
             provenance=Provenance(
                 actor_kind=ActorKind.AGENT,
                 actor_id=self._model,
                 method="chat",
             ),
         )
-        self._cache.save(cache_key, model_payload)
+        self._cache.save(pending.cache_key, payload)
         self._routes.save(route)
         return _Outcome(
-            item=_item(packet, project.id, "processed", verdict),
+            item=_item(pending.packet, pending.project.id, "processed", verdict),
             mentions=len(mentions),
             dropped=dropped,
         )
+
+    def _process_batch(
+        self,
+        chunk: list[tuple[SourcePacket, Project]],
+        *,
+        texts_by_capture: Mapping[CaptureId, _FieldTexts],
+        pre_ranks: Mapping[str, int],
+        query: RegistryExtractQuery,
+        routed: set[tuple[str, str, str]],
+    ) -> list[_Outcome]:
+        cache_model = self._cache_model(query.batch_size)
+        prepared: list[_Outcome | _Pending] = [
+            self._prepare(
+                packet=packet,
+                project=project,
+                texts=texts_by_capture[packet.capture_id],
+                pre_rank=pre_ranks[packet.capture_id],
+                query=query,
+                previews=[],
+                routed=routed,
+                cache_model=cache_model,
+            )
+            for packet, project in chunk
+        ]
+        outcomes: dict[int, _Outcome] = {
+            index: item for index, item in enumerate(prepared) if isinstance(item, _Outcome)
+        }
+        pending = [
+            (index, item) for index, item in enumerate(prepared) if isinstance(item, _Pending)
+        ]
+        if pending:
+            identifiers = [f"{item.packet.source_id}|{item.project.id}" for _, item in pending]
+            batched = "\n\n".join(
+                f"{batch_marker(identifier)}\n{item.user_prompt}"
+                for identifier, (_, item) in zip(identifiers, pending, strict=True)
+            )
+            text, _error = self._complete_text(batched, system=BATCH_SYSTEM_PROMPT)
+            objects = extract_json_objects_by_id(text or "", identifiers)
+            for identifier, (index, item) in zip(identifiers, pending, strict=True):
+                payload = objects.get(identifier)
+                if payload is not None:
+                    try:
+                        _verdict(payload)
+                    except _InvalidModelResponse:
+                        payload = None
+                if payload is None:
+                    outcomes[index] = self._process(
+                        packet=item.packet,
+                        project=item.project,
+                        texts=item.texts,
+                        pre_rank=item.pre_rank,
+                        query=query,
+                        previews=[],
+                        routed=routed,
+                    )
+                    continue
+                outcomes[index] = self._finish(item, payload)
+        return [outcomes[index] for index in range(len(chunk))]
+
+    def _cache_model(self, batch_size: int) -> str:
+        return self._model if batch_size == 1 else f"{self._model}#batch{batch_size}"
+
+    def _complete_text(
+        self, user_prompt: str, *, system: str = SYSTEM_PROMPT
+    ) -> tuple[str | None, str | None]:
+        error: str | None = None
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                return self._client.complete(system, user_prompt), None
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                if attempt + 1 < _MAX_ATTEMPTS:
+                    time.sleep(self._retry_backoff * (2**attempt))
+        return None, error
 
     def _cached_outcome(
         self,

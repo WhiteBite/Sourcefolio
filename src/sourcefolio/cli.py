@@ -888,7 +888,7 @@ def _transcribe(args: argparse.Namespace) -> int:
                 language=args.language,
                 cpu_threads=args.cpu_threads,
                 num_workers=args.num_workers,
-                batch_size=args.batch_size,
+                batch_size=int(getattr(args, "batch_size", 1) or 1),
                 temp_root=Path(args.temp_dir).resolve(),
                 max_media_bytes=args.max_mb * 1024**2,
             )
@@ -1459,7 +1459,7 @@ def _item_note(args: argparse.Namespace) -> int:
                 base_url=config.base_url,
                 api_key=config.api_key,
                 model=config.model,
-                max_tokens=args.max_tokens,
+                max_tokens=getattr(args, "max_tokens", None),
             )
         ),
         cache=FileSystemLlmCache(derived_root, namespace=ItemNoteRunner.CACHE_NAMESPACE),
@@ -1476,7 +1476,7 @@ def _item_note(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             max_ocr_kb=args.max_ocr_kb,
             concurrency=args.concurrency,
-            batch_size=args.batch_size,
+            batch_size=int(getattr(args, "batch_size", 1) or 1),
         )
     )
     output: dict[str, object] = {
@@ -1659,6 +1659,7 @@ def _project_fit(args: argparse.Namespace) -> int:
                 base_url=config.base_url,
                 api_key=config.api_key,
                 model=config.model,
+                max_tokens=getattr(args, "max_tokens", None),
             )
         ),
         cache=FileSystemLlmCache(derived_root, namespace=ProjectFitRunner.CACHE_NAMESPACE),
@@ -1677,6 +1678,7 @@ def _project_fit(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             max_ocr_kb=args.max_ocr_kb,
             concurrency=args.concurrency,
+            batch_size=int(getattr(args, "batch_size", 1) or 1),
         )
     )
     note_paths: list[str] = []
@@ -1742,6 +1744,7 @@ def _registry_extract(args: argparse.Namespace) -> int:
                 base_url=config.base_url,
                 api_key=config.api_key,
                 model=config.model,
+                max_tokens=getattr(args, "max_tokens", None),
             )
         ),
         cache=FileSystemLlmCache(derived_root, "registry-llm"),
@@ -1763,6 +1766,7 @@ def _registry_extract(args: argparse.Namespace) -> int:
             new_only=args.new,
             dry_run=args.dry_run,
             concurrency=args.concurrency,
+            batch_size=int(getattr(args, "batch_size", 1) or 1),
         )
     )
     if report.dry_run:
@@ -2901,6 +2905,8 @@ def _build_parser() -> argparse.ArgumentParser:
     project_fit.add_argument("--vault", default="data/vault")
     project_fit.add_argument("--limit", type=int, help="process at most N captures")
     project_fit.add_argument("--concurrency", type=int, default=1)
+    project_fit.add_argument("--batch-size", type=int, default=1)
+    project_fit.add_argument("--max-tokens", type=int)
     project_fit.add_argument(
         "--max-ocr-kb",
         type=int,
@@ -2959,6 +2965,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="write an immutable JSON report; use a new path per run",
     )
     registry_extract.add_argument("--concurrency", type=int, default=1)
+    registry_extract.add_argument("--batch-size", type=int, default=1)
+    registry_extract.add_argument("--max-tokens", type=int)
     registry_extract.add_argument("--dry-run", action="store_true", help="report without writing")
     registry_extract.add_argument("--base-url")
     registry_extract.add_argument("--api-key")

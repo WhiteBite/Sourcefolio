@@ -17,7 +17,12 @@ from sourcefolio.application.entity_extraction import find_repositories
 from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
-from sourcefolio.application.llm_text import extract_json_object
+from sourcefolio.application.llm_text import (
+    BATCH_PROMPT_SUFFIX,
+    batch_marker,
+    extract_json_object,
+    extract_json_objects_by_id,
+)
 from sourcefolio.application.ports import SourcePacketRepository
 from sourcefolio.application.registry_rank import rank_captures
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
@@ -59,12 +64,7 @@ SYSTEM_PROMPT = (
 
 GENERATOR_VERSION = "3"
 
-BATCH_SYSTEM_PROMPT = (
-    SYSTEM_PROMPT + " You are given several items separated by '=== ITEM <id> ===' markers. "
-    "Return ONLY one JSON array with exactly one object per item, in the same order, "
-    'and each object must carry "id" copied verbatim from its marker. '
-    "Judge every item only from the text under its own marker."
-)
+BATCH_SYSTEM_PROMPT = SYSTEM_PROMPT + BATCH_PROMPT_SUFFIX
 _MAX_COMMENTS = 10
 _MAX_TOPICS = 6
 _MAX_SUMMARY_CHARS = 500
@@ -474,28 +474,6 @@ def build_item_prompt(packet: SourcePacket, ocr_text: str) -> str:
     return "\n".join(lines)
 
 
-def _batch_objects(text: str, source_ids: list[str]) -> dict[str, dict[str, object]]:
-    start = text.find("[")
-    end = text.rfind("]")
-    if start == -1 or end <= start:
-        return {}
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(parsed, list):
-        return {}
-    wanted = set(source_ids)
-    objects: dict[str, dict[str, object]] = {}
-    for item in parsed:
-        if not isinstance(item, dict):
-            continue
-        identifier = item.get("id")
-        if isinstance(identifier, str) and identifier in wanted and identifier not in objects:
-            objects[identifier] = item
-    return objects
-
-
 def item_cache_key(packet: SourcePacket, user_prompt: str, *, model: str) -> str:
     material = f"{GENERATOR_VERSION}\x00{model}\x00{user_prompt}"
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
@@ -626,11 +604,11 @@ class ItemNoteRunner:
             pending.append((offset, packet, user_prompt, key, fingerprint))
         if pending:
             batched_prompt = "\n\n".join(
-                f"=== ITEM {packet.source_id} ===\n{user_prompt}"
+                f"{batch_marker(packet.source_id)}\n{user_prompt}"
                 for _, packet, user_prompt, _, _ in pending
             )
             answer, _error = self._complete(batched_prompt, system=BATCH_SYSTEM_PROMPT)
-            objects = _batch_objects(
+            objects = extract_json_objects_by_id(
                 answer or "", [packet.source_id for _, packet, _, _, _ in pending]
             )
             for offset, packet, user_prompt, key, fingerprint in pending:

@@ -1029,3 +1029,78 @@ def test_item_note_is_injected_into_route_prompt(tmp_path: Path) -> None:
     assert "Value: Можно взять как библиотеку" in prompt
     assert "Topics: text, tools" in prompt
     assert "Kind: library (confidence: high)" in prompt
+
+
+class BatchChatClient:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.systems: list[str] = []
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        raise NotImplementedError
+
+
+BATCH_MENTION = {
+    "verdict": "candidate",
+    "reason": "useful library",
+    "mentions": [
+        {
+            "name": "Alpha Tool",
+            "kind": "library",
+            "fit": "high",
+            "quote": "Alpha Tool is a useful library",
+            "field": "description",
+            "comment_index": None,
+        }
+    ],
+}
+
+
+def _batch_client(pairs: list[tuple[str, str]]) -> BatchChatClient:
+    class BatchClient(BatchChatClient):
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls += 1
+            self.systems.append(system_prompt)
+            return json.dumps(
+                [
+                    dict(BATCH_MENTION, id=f"{source_id}|{project_id}")
+                    for source_id, project_id in pairs
+                ]
+            )
+
+    return BatchClient()
+
+
+def test_registry_extract_batches_pairs_in_one_call(tmp_path: Path) -> None:
+    first = add_packet(tmp_path, "one", desc=DESCRIPTION)
+    second = add_packet(tmp_path, "two", desc=DESCRIPTION)
+    client = _batch_client([(first.source_id, "sourcefolio"), (second.source_id, "sourcefolio")])
+
+    report = extractor(tmp_path, client).run(RegistryExtractQuery(projects=SINGLE, batch_size=2))
+
+    assert client.calls == 1
+    assert "=== ITEM" in client.systems[0]
+    assert report.routes_processed == 2
+    assert report.failed == 0
+    assert report.verdicts["candidate"] == 2
+    assert report.mentions == 2
+
+
+def test_registry_extract_batch_falls_back_when_object_is_missing(tmp_path: Path) -> None:
+    first = add_packet(tmp_path, "one", desc=DESCRIPTION)
+    add_packet(tmp_path, "two", desc=DESCRIPTION)
+
+    class BatchClient(BatchChatClient):
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                return json.dumps([dict(BATCH_MENTION, id=f"{first.source_id}|sourcefolio")])
+            return json.dumps(BATCH_MENTION)
+
+    client = BatchClient()
+    report = extractor(tmp_path, client).run(RegistryExtractQuery(projects=SINGLE, batch_size=2))
+
+    assert client.calls == 2
+    assert report.routes_processed == 2
+    assert report.failed == 0
+    assert report.verdicts["candidate"] == 2

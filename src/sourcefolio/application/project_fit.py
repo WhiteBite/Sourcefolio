@@ -16,7 +16,12 @@ from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.item_note import ItemNoteStore, note_prompt_block
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_ports import ChatClient, LlmCacheStore
-from sourcefolio.application.llm_text import extract_json_object
+from sourcefolio.application.llm_text import (
+    BATCH_PROMPT_SUFFIX,
+    batch_marker,
+    extract_json_object,
+    extract_json_objects_by_id,
+)
 from sourcefolio.application.markdown import (
     card_link_ids,
     escape,
@@ -43,6 +48,8 @@ SYSTEM_PROMPT = (
     "and matches to an empty array. "
     "Never invent facts that are absent from the item metadata."
 )
+
+BATCH_SYSTEM_PROMPT = SYSTEM_PROMPT + BATCH_PROMPT_SUFFIX
 
 _MAX_COMMENTS = 10
 _FITS = frozenset({"high", "medium", "low"})
@@ -278,6 +285,7 @@ class ProjectFitQuery:
     refresh: bool = False
     dry_run: bool = False
     max_ocr_kb: int = 20
+    batch_size: int = 1
 
     def __post_init__(self) -> None:
         if any(not name.strip() for name in self.collections):
@@ -286,6 +294,8 @@ class ProjectFitQuery:
             raise ValueError("limit must be at least 1")
         if self.max_ocr_kb < 1:
             raise ValueError("max_ocr_kb must be at least 1")
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -625,17 +635,22 @@ class ProjectFitRunner:
         previews: list[tuple[str, str]] = []
         total = len(selected)
 
-        def work(
-            packet: SourcePacket,
-        ) -> tuple[SourcePacket, str, ProjectFitResult | None, str | None]:
+        cache_model = self._cache_model(query.batch_size)
+
+        def prompt_for(packet: SourcePacket) -> str:
             ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
-            user_prompt = _build_user_prompt(
+            return _build_user_prompt(
                 packet,
                 self._projects,
                 ocr_text,
                 self._note_text(packet.capture_id),
             )
-            key = _cache_key(packet, user_prompt, model=self._model)
+
+        def work(
+            packet: SourcePacket,
+        ) -> tuple[SourcePacket, str, ProjectFitResult | None, str | None]:
+            user_prompt = prompt_for(packet)
+            key = _cache_key(packet, user_prompt, model=cache_model)
             if not query.refresh:
                 try:
                     cached = self._cache.load(key)
@@ -651,12 +666,68 @@ class ProjectFitRunner:
             self._cache.save(key, fit.to_payload())
             return packet, "processed", fit, None
 
-        if query.concurrency == 1 or query.dry_run or len(selected) <= 1:
+        def work_batch(
+            chunk: list[SourcePacket],
+        ) -> list[tuple[SourcePacket, str, ProjectFitResult | None, str | None]]:
+            prompts = {packet.source_id: prompt_for(packet) for packet in chunk}
+            keys = {
+                packet.source_id: _cache_key(packet, prompts[packet.source_id], model=cache_model)
+                for packet in chunk
+            }
+            resolved: dict[str, tuple[SourcePacket, str, ProjectFitResult | None, str | None]] = {}
+            pending: list[SourcePacket] = []
+            for packet in chunk:
+                if not query.refresh:
+                    try:
+                        cached = self._cache.load(keys[packet.source_id])
+                    except Exception:
+                        cached = None
+                    if cached is not None:
+                        resolved[packet.source_id] = (
+                            packet,
+                            "skipped_cached",
+                            ProjectFitResult.from_payload(cached),
+                            None,
+                        )
+                        continue
+                pending.append(packet)
+            if pending:
+                batched = "\n\n".join(
+                    f"{batch_marker(packet.source_id)}\n{prompts[packet.source_id]}"
+                    for packet in pending
+                )
+                _text, _error = self._complete_text(batched, system=BATCH_SYSTEM_PROMPT)
+                objects = extract_json_objects_by_id(
+                    _text or "", [packet.source_id for packet in pending]
+                )
+                for packet in pending:
+                    payload = objects.get(packet.source_id)
+                    if payload is None or "relevant" not in payload:
+                        resolved[packet.source_id] = work(packet)
+                        continue
+                    fit = ProjectFitResult.from_payload(payload)
+                    self._cache.save(keys[packet.source_id], fit.to_payload())
+                    resolved[packet.source_id] = (packet, "processed", fit, None)
+            return [resolved[packet.source_id] for packet in chunk]
+
+        if query.batch_size > 1 and not query.dry_run and len(selected) > 1:
+            chunks = [
+                selected[index : index + query.batch_size]
+                for index in range(0, len(selected), query.batch_size)
+            ]
+            if query.concurrency == 1 or len(chunks) <= 1:
+                groups = [work_batch(chunk) for chunk in chunks]
+            else:
+                with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
+                    futures = [pool.submit(work_batch, chunk) for chunk in chunks]
+                    groups = [future.result() for future in futures]
+            outcomes = [outcome for group in groups for outcome in group]
+        elif query.concurrency == 1 or query.dry_run or len(selected) <= 1:
             outcomes = [work(packet) for packet in selected]
         else:
             with ThreadPoolExecutor(max_workers=query.concurrency) as pool:
-                futures = [pool.submit(work, packet) for packet in selected]
-                outcomes = [future.result() for future in futures]
+                single_futures = [pool.submit(work, packet) for packet in selected]
+                outcomes = [future.result() for future in single_futures]
         for position, (packet, status, fit, detail) in enumerate(outcomes, start=1):
             if status == "skipped_cached" and fit is not None:
                 entries[packet.source_id] = self._entry(packet, fit, existing.get(packet.source_id))
@@ -705,6 +776,22 @@ class ProjectFitRunner:
         if note is None:
             return ""
         return note_prompt_block(note)
+
+    def _cache_model(self, batch_size: int) -> str:
+        return self._model if batch_size == 1 else f"{self._model}#batch{batch_size}"
+
+    def _complete_text(
+        self, user_prompt: str, *, system: str = SYSTEM_PROMPT
+    ) -> tuple[str | None, str | None]:
+        error: str | None = None
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                return self._client.complete(system, user_prompt), None
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                if attempt + 1 < _MAX_ATTEMPTS:
+                    self._sleep(self._retry_backoff * (2**attempt))
+        return None, error
 
     def _complete(self, user_prompt: str) -> tuple[ProjectFitResult | None, str | None]:
         error: str | None = None
