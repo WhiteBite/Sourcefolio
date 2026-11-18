@@ -213,7 +213,7 @@ def test_visual_note_isolates_vision_failure(tmp_path: Path) -> None:
 
     assert report.failed == 1
     assert store.saved == []
-    assert report.results[0].error == "1 frame(s) failed"
+    assert report.results[0].error == "1 frame(s) failed: vision boom"
 
 
 def test_visual_note_skips_sources_without_video(tmp_path: Path) -> None:

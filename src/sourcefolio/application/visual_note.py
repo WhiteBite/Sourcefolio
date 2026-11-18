@@ -45,7 +45,8 @@ SYSTEM_PROMPT = (
 )
 
 _MAX_FRAMES = 8
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 5
+_RETRY_BACKOFF_CAP = 20.0
 _MAX_IMAGE_BYTES = 16 * 1024**2
 _MAX_ITEMS = 8
 _MAX_LIST_CHARS = 240
@@ -311,6 +312,7 @@ class VisualNoteRunner:
         reused = 0
         dropped_total = 0
         failures = 0
+        last_error: str | None = None
         preview: tuple[str, str] | None = None
         for artifact, frame, slide in frames:
             existing = None
@@ -332,10 +334,9 @@ class VisualNoteRunner:
                 created_notes += 1
                 continue
             text, describe_error = self._describe(frame)
-            _ = describe_error
             if text is None:
                 failures += 1
-                _ = error
+                last_error = describe_error or last_error
                 continue
             note, dropped = self._build_note(packet, artifact, frame, slide, text)
             if note is None:
@@ -358,7 +359,11 @@ class VisualNoteRunner:
                 frames=len(frames),
                 notes=created_notes + reused,
                 quotes_dropped=dropped_total,
-                error=f"{failures} frame(s) failed" if failures else None,
+                error=(
+                    f"{failures} frame(s) failed: {last_error}"
+                    if failures and last_error
+                    else (f"{failures} frame(s) failed" if failures else None)
+                ),
             ),
             preview,
         )
@@ -412,7 +417,7 @@ class VisualNoteRunner:
             except Exception as exc:
                 error = _reason(exc)
                 if attempt + 1 < _MAX_ATTEMPTS:
-                    self._sleep(self._retry_backoff * (2**attempt))
+                    self._sleep(min(self._retry_backoff * (2**attempt), _RETRY_BACKOFF_CAP))
         return None, error
 
     def _build_note(
