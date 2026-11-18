@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import JsonValue, model_validator
+from pydantic import Field, JsonValue, model_validator
 
 from sourcefolio.domain.common import (
     ContractModel,
@@ -22,6 +22,7 @@ class VisualNoteContent(ContractModel):
     capture_id: CaptureId
     artifact_id: ArtifactId
     frame_seconds: float
+    slide: int | None = Field(default=None, ge=1)
     model: NonEmptyStr
     prompt_fingerprint: str
     created_at: UtcDateTime
@@ -57,6 +58,7 @@ class VisualNote(VisualNoteContent):
         capture_id: CaptureId,
         artifact_id: ArtifactId,
         frame_seconds: float,
+        slide: int | None = None,
         model: str,
         prompt_fingerprint: str,
         created_at: UtcDateTime,
@@ -76,6 +78,7 @@ class VisualNote(VisualNoteContent):
             capture_id=capture_id,
             artifact_id=artifact_id,
             frame_seconds=frame_seconds,
+            slide=slide,
             model=model,
             prompt_fingerprint=prompt_fingerprint,
             created_at=created_at,
@@ -101,6 +104,7 @@ class VisualNote(VisualNoteContent):
             "capture_id": self.capture_id,
             "artifact_id": self.artifact_id,
             "frame_seconds": self.frame_seconds,
+            "slide": self.slide,
             "model": self.model,
             "prompt_fingerprint": self.prompt_fingerprint,
             "created_at": self.created_at.isoformat(),
@@ -127,6 +131,7 @@ class VisualNote(VisualNoteContent):
             capture_id=_as_str(payload.get("capture_id")),
             artifact_id=_as_str(payload.get("artifact_id")),
             frame_seconds=_as_float(payload.get("frame_seconds")),
+            slide=_as_slide(payload.get("slide")),
             model=_as_str(payload.get("model")),
             prompt_fingerprint=_as_str(payload.get("prompt_fingerprint")),
             created_at=created_at,
@@ -151,6 +156,12 @@ def _as_float(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("visual note has no frame_seconds")
     return float(value)
+
+
+def _as_slide(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 1 else None
 
 
 def _as_tuple(value: object) -> tuple[str, ...]:

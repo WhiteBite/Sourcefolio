@@ -224,3 +224,78 @@ def test_visual_note_skips_sources_without_video(tmp_path: Path) -> None:
     )
 
     assert report.selected == 0
+
+
+class _SlideLocator:
+    def __init__(self, slide: int) -> None:
+        self.kind = LocatorKind.SLIDE
+        self.slide = slide
+
+
+class _SlideRequest:
+    def __init__(self, slide: int) -> None:
+        self.locator = _SlideLocator(slide)
+
+
+class _SlideRecord:
+    def __init__(self, text: str, slide: int) -> None:
+        self.text = text
+        self.request = _SlideRequest(slide)
+
+
+def add_slideshow_packet(root: Path, external_id: str) -> SourcePacket:
+    return (
+        ArchiveCapture(
+            artifacts=FileSystemArtifactStore(root),
+            packets=FileSystemSourcePacketRepository(root),
+        )
+        .handle(
+            ArchiveCaptureCommand(
+                source=SourceIdentity(
+                    platform="tiktok",
+                    kind=SourceKind.SLIDESHOW,
+                    external_id=external_id,
+                    canonical_url=f"https://www.tiktok.com/@x/photo/{external_id}",
+                ),
+                captured_at=NOW,
+                collector=Provenance(actor_kind=ActorKind.TOOL, actor_id="test", method="test"),
+                collections=(CollectionMembership(name="design"),),
+                artifacts=(
+                    ArtifactPayload(
+                        role=ArtifactRole.ORIGINAL_IMAGE,
+                        media_type="image/jpeg",
+                        stream=io.BytesIO(b"jpeg-one"),
+                    ),
+                    ArtifactPayload(
+                        role=ArtifactRole.ORIGINAL_IMAGE,
+                        media_type="image/jpeg",
+                        stream=io.BytesIO(b"jpeg-two"),
+                    ),
+                ),
+            )
+        )
+        .packet
+    )
+
+
+def test_visual_note_reads_slideshow_images(tmp_path: Path) -> None:
+    packet = add_slideshow_packet(tmp_path, "slides")
+    payload = dict(READING, text_quotes=["Slide headline", "made up line"])
+    vision = FakeVision(payload)
+    frames = FakeFrames(())
+    store = FakeStore()
+    extractions = FakeExtractions([_SlideRecord("Slide headline top", 1)])
+
+    report = runner(tmp_path, vision, frames, store, extractions=extractions).run(
+        VisualNoteQuery(collections=("design",))
+    )
+
+    assert frames.calls == 0
+    assert report.notes == 2
+    assert [note.slide for note in store.saved] == [1, 2]
+    assert store.saved[0].text_quotes == ("Slide headline",)
+    assert store.saved[0].grounded is True
+    assert store.saved[1].text_quotes == ()
+    assert store.saved[1].grounded is False
+    assert store.saved[0].artifact_id != store.saved[1].artifact_id
+    assert store.saved[0].capture_id == packet.capture_id

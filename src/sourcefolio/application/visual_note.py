@@ -46,6 +46,7 @@ SYSTEM_PROMPT = (
 
 _MAX_FRAMES = 8
 _MAX_ATTEMPTS = 3
+_MAX_IMAGE_BYTES = 16 * 1024**2
 _MAX_ITEMS = 8
 _MAX_LIST_CHARS = 240
 _MAX_SUMMARY_CHARS = 600
@@ -182,12 +183,21 @@ def _frame_ocr_text(
     capture_id: CaptureId,
     start_seconds: float,
     end_seconds: float,
+    *,
+    slide: int | None = None,
 ) -> str:
     if extractions is None:
         return ""
     parts: list[str] = []
     for record in extractions.iter_for_capture(capture_id):
         locator = record.request.locator
+        if slide is not None:
+            if locator.kind != LocatorKind.SLIDE or locator.slide != slide:
+                continue
+            text = record.text.strip()
+            if text:
+                parts.append(text)
+            continue
         if locator.kind != LocatorKind.TIMESTAMP:
             continue
         record_start = locator.start_seconds or 0.0
@@ -269,19 +279,11 @@ class VisualNoteRunner:
         query: VisualNoteQuery,
         total: int,
     ) -> tuple[VisualNoteItemResult, tuple[str, str] | None]:
-        artifact = _video_artifact(packet)
-        if artifact is None:
-            return self._result(packet, "skipped", error="no video artifact"), None
-        try:
-            with self._artifacts.open(artifact.artifact_id) as content:
-                frames = self._frames.extract(
-                    content,
-                    interval_seconds=query.interval_seconds,
-                    max_frames=query.max_frames,
-                )
-        except Exception as exc:
+        stills, error = self._stills(packet, query)
+        if error is not None:
             self._emit(position, total, "failed")
-            return self._result(packet, "failed", error=_reason(exc)), None
+            return self._result(packet, "failed", error=error), None
+        frames = stills
         if not frames:
             return self._result(packet, "skipped", error="no frames extracted"), None
         created_notes = 0
@@ -289,7 +291,7 @@ class VisualNoteRunner:
         dropped_total = 0
         failures = 0
         preview: tuple[str, str] | None = None
-        for frame in frames:
+        for artifact, frame, slide in frames:
             existing = None
             if not query.refresh:
                 try:
@@ -308,12 +310,13 @@ class VisualNoteRunner:
                     preview = (SYSTEM_PROMPT, f"frame at {frame.start_seconds:.1f}s")
                 created_notes += 1
                 continue
-            text, error = self._describe(frame)
+            text, describe_error = self._describe(frame)
+            _ = describe_error
             if text is None:
                 failures += 1
                 _ = error
                 continue
-            note, dropped = self._build_note(packet, artifact, frame, text)
+            note, dropped = self._build_note(packet, artifact, frame, slide, text)
             if note is None:
                 failures += 1
                 continue
@@ -339,6 +342,42 @@ class VisualNoteRunner:
             preview,
         )
 
+    def _stills(
+        self,
+        packet: SourcePacket,
+        query: VisualNoteQuery,
+    ) -> tuple[list[tuple[ArtifactRef, Frame, int | None]], str | None]:
+        video = _video_artifact(packet)
+        if video is not None and packet.source.kind == SourceKind.VIDEO:
+            try:
+                with self._artifacts.open(video.artifact_id) as content:
+                    frames = self._frames.extract(
+                        content,
+                        interval_seconds=query.interval_seconds,
+                        max_frames=query.max_frames,
+                    )
+            except Exception as exc:
+                return [], _reason(exc)
+            return [(video, frame, None) for frame in frames], None
+        images = [a for a in packet.artifacts if a.role == ArtifactRole.ORIGINAL_IMAGE]
+        stills: list[tuple[ArtifactRef, Frame, int | None]] = []
+        for index, image in enumerate(images[: query.max_frames], start=1):
+            try:
+                with self._artifacts.open(image.artifact_id) as content:
+                    data = content.read(_MAX_IMAGE_BYTES + 1)
+            except Exception as exc:
+                return [], _reason(exc)
+            if not data or len(data) > _MAX_IMAGE_BYTES:
+                continue
+            stills.append(
+                (
+                    image,
+                    Frame(start_seconds=float(index), end_seconds=float(index) + 1.0, image=data),
+                    index,
+                )
+            )
+        return stills, None
+
     def _describe(self, frame: Frame) -> tuple[str | None, str | None]:
         error: str | None = None
         for attempt in range(_MAX_ATTEMPTS):
@@ -360,6 +399,7 @@ class VisualNoteRunner:
         packet: SourcePacket,
         artifact: ArtifactRef,
         frame: Frame,
+        slide: int | None,
         text: str,
     ) -> tuple[VisualNote | None, int]:
         try:
@@ -376,6 +416,7 @@ class VisualNoteRunner:
                 packet.capture_id,
                 frame.start_seconds,
                 frame.end_seconds,
+                slide=slide,
             ),
         )
         limitations: list[str] = []
@@ -388,6 +429,7 @@ class VisualNoteRunner:
             capture_id=packet.capture_id,
             artifact_id=artifact.artifact_id,
             frame_seconds=frame.start_seconds,
+            slide=slide,
             model=self._model,
             prompt_fingerprint=self._fingerprint,
             created_at=self._clock(),
@@ -416,8 +458,13 @@ class VisualNoteRunner:
                 not collections
                 or collections & {item.name.casefold() for item in packet.collections}
             )
-            and _video_artifact(packet) is not None
-            and packet.source.kind == SourceKind.VIDEO
+            and (
+                (packet.source.kind == SourceKind.VIDEO and _video_artifact(packet) is not None)
+                or (
+                    packet.source.kind == SourceKind.SLIDESHOW
+                    and any(a.role == ArtifactRole.ORIGINAL_IMAGE for a in packet.artifacts)
+                )
+            )
         ]
         selected.sort(key=lambda packet: (-packet.captured_at.timestamp(), packet.capture_id))
         if query.limit is not None:
