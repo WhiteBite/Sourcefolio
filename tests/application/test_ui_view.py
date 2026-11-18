@@ -292,6 +292,7 @@ def test_ui_view_writes_single_self_contained_page(tmp_path: Path) -> None:
         "repositories",
         "needs_media",
         "described",
+        "visuals",
     }
     assert item["platform"] == "tiktok"
     assert item["kind"] == "video"

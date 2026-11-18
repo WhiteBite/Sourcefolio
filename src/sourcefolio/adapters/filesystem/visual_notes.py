@@ -30,6 +30,21 @@ class FileSystemVisualNoteStore:
                 return note
         return None
 
+    def for_capture(self, capture_id: CaptureId) -> tuple[VisualNote, ...]:
+        newest: dict[int, tuple[float, VisualNote]] = {}
+        for path in self._paths(capture_id):
+            note = _read(path)
+            if note is None:
+                continue
+            key = round(note.frame_seconds * 10)
+            stamp = _mtime(path)
+            current = newest.get(key)
+            if current is None or stamp > current[0]:
+                newest[key] = (stamp, note)
+        return tuple(
+            note for _, note in sorted(newest.values(), key=lambda item: item[1].frame_seconds)
+        )
+
     def iter_all(self) -> tuple[VisualNote, ...]:
         newest: dict[tuple[str, int], tuple[float, VisualNote]] = {}
         if not self._root.is_dir():

@@ -22,7 +22,9 @@ from sourcefolio.application.saved_index import (
     saved_int,
     saved_str,
 )
+from sourcefolio.application.visual_note import VisualNoteStore
 from sourcefolio.domain.source import ArtifactRef, SourcePacket
+from sourcefolio.domain.visual import VisualNote
 
 _MAX_COMMENTS = 10
 
@@ -81,12 +83,14 @@ class SourceCardProjection:
         store: ProjectionStore,
         extractions: ExtractionRepository | None = None,
         notes: ItemNoteStore | None = None,
+        visual_notes: VisualNoteStore | None = None,
     ) -> None:
         self._packets = packets
         self._artifacts = artifacts
         self._store = store
         self._extractions = extractions
         self._notes = notes
+        self._visual_notes = visual_notes
 
     def rebuild(self) -> int:
         latest = latest_capture_per_source(self._packets.iter_packets())
@@ -141,6 +145,11 @@ class SourceCardProjection:
         lines.append("")
         return GeneratedDocument(path="index.md", content="\n".join(lines))
 
+    def _visual_for(self, packet: SourcePacket) -> tuple[VisualNote, ...]:
+        if self._visual_notes is None:
+            return ()
+        return self._visual_notes.for_capture(packet.capture_id)
+
     def _note_for(self, packet: SourcePacket) -> ItemNote | None:
         if self._notes is None:
             return None
@@ -153,6 +162,7 @@ class SourceCardProjection:
             else ()
         )
         note = self._notes.for_capture(packet.capture_id) if self._notes is not None else None
+        visuals = self._visual_for(packet)
         collections = [collection.name for collection in packet.collections]
         saved = saved_index(packet)
         author = saved_str(saved, "author")
@@ -189,6 +199,7 @@ class SourceCardProjection:
                 "item_topics": list(domain_topics(note)) if note is not None else None,
                 "item_evidence": (note.evidence or None) if note is not None else None,
                 "item_repositories": list(note.repositories) if note is not None else None,
+                "has_visual_note": bool(visuals),
             },
             schema_version="source-card/v1",
             generator_version="3",
@@ -274,6 +285,35 @@ class SourceCardProjection:
             lines.extend(["## Limitations", ""])
             lines.extend(f"- {escape(item)}" for item in packet.limitations)
             lines.append("")
+
+        if visuals:
+            lines.extend(["## Design", ""])
+            for visual in visuals:
+                anchor = (
+                    f"slide {visual.slide}"
+                    if visual.slide is not None
+                    else f"{visual.frame_seconds:.1f}s"
+                )
+                lines.extend([f"### {anchor}", ""])
+                lines.extend([escape(visual.summary), ""])
+                if visual.layout:
+                    lines.append(f"- Layout: {escape(visual.layout)}")
+                if visual.components:
+                    lines.append(f"- Components: {escape(', '.join(visual.components))}")
+                if visual.palette:
+                    lines.append(f"- Palette: {escape(', '.join(visual.palette))}")
+                if visual.typography:
+                    lines.append(f"- Typography: {escape(visual.typography)}")
+                if visual.reusable:
+                    lines.append(f"- Reusable: {escape('; '.join(visual.reusable))}")
+                lines.append("")
+                if visual.text_quotes:
+                    lines.extend("> " + escape(quote) for quote in visual.text_quotes)
+                    lines.append("")
+                if visual.limitations:
+                    lines.extend(f"- Limitation: {escape(item)}" for item in visual.limitations)
+                    lines.append("")
+
         lines.extend(
             [
                 "## Artifacts",

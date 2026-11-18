@@ -18,8 +18,10 @@ from sourcefolio.application.projection_ports import HumanNoteReader, Projection
 from sourcefolio.application.projection_types import GeneratedDocument
 from sourcefolio.application.registry_queue import RegistryQueue, RegistryQueueBuilder
 from sourcefolio.application.saved_index import saved_index, saved_int, saved_str
+from sourcefolio.application.visual_note import VisualNoteStore
 from sourcefolio.domain.extraction import ExtractionRecord
 from sourcefolio.domain.source import ArtifactRef, CaptureStatus, SourcePacket
+from sourcefolio.domain.visual import VisualNote
 
 _SCHEMA_VERSION = "sourcefolio-ui/v1"
 _GENERATOR_VERSION = "5"
@@ -265,6 +267,7 @@ class UiViewProjection:
         clock: Callable[[], datetime] | None = None,
         uri_prefix: str = "",
         registry: RegistryQueueBuilder | None = None,
+        visual_notes: VisualNoteStore | None = None,
     ) -> None:
         if limit is not None and limit < 1:
             raise ValueError("limit must be at least 1")
@@ -278,6 +281,7 @@ class UiViewProjection:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._uri_prefix = uri_prefix
         self._registry = registry
+        self._visual_notes = visual_notes
 
     def rebuild(self) -> int:
         payload = self._build_payload()
@@ -309,6 +313,7 @@ class UiViewProjection:
         records: tuple[ExtractionRecord, ...],
         annotation: Mapping[str, str | None],
         note: ItemNote | None,
+        visuals: tuple[VisualNote, ...] = (),
     ) -> dict[str, object]:
         saved = saved_index(packet)
         description = saved_str(saved, "desc")
@@ -370,6 +375,7 @@ class UiViewProjection:
             "repositories": list(note.repositories) if note is not None else [],
             "needs_media": note.needs_media if note is not None else False,
             "described": note is not None,
+            "visuals": [_visual_view(item) for item in visuals],
         }
 
     def _build_payload(
@@ -390,6 +396,9 @@ class UiViewProjection:
             if self._item_notes is not None
             else {}
         )
+        visuals: dict[str, tuple[VisualNote, ...]] = (
+            _grouped(self._visual_notes.iter_all()) if self._visual_notes is not None else {}
+        )
         items: list[dict[str, object]] = []
         status_counts: Counter[str] = Counter()
         collection_counts: Counter[str] = Counter()
@@ -400,7 +409,15 @@ class UiViewProjection:
                 else ()
             )
             annotation = annotations.get(packet.source_id, _EMPTY_ANNOTATION)
-            items.append(self._item_view(packet, records, annotation, notes.get(packet.capture_id)))
+            items.append(
+                self._item_view(
+                    packet,
+                    records,
+                    annotation,
+                    notes.get(packet.capture_id),
+                    visuals.get(packet.capture_id, ()),
+                )
+            )
             status_counts[packet.status.value] += 1
             for collection in packet.collections:
                 collection_counts[collection.name] += 1
@@ -427,6 +444,32 @@ class UiViewProjection:
         if self._registry is not None:
             payload["registry"] = registry_view(self._registry.build())
         return payload
+
+
+def _visual_view(note: VisualNote) -> dict[str, object]:
+    anchor = f"слайд {note.slide}" if note.slide is not None else f"кадр {note.frame_seconds:.0f} с"
+    return {
+        "anchor": anchor,
+        "summary": note.summary[:300],
+        "layout": note.layout[:300],
+        "components": list(note.components)[:8],
+        "palette": list(note.palette)[:6],
+        "typography": note.typography[:200],
+        "reusable": list(note.reusable)[:4],
+        "quotes": list(note.text_quotes)[:3],
+        "grounded": note.grounded,
+        "limitations": list(note.limitations)[:2],
+    }
+
+
+def _grouped(notes: tuple[VisualNote, ...]) -> dict[str, tuple[VisualNote, ...]]:
+    grouped: dict[str, list[VisualNote]] = {}
+    for note in notes:
+        grouped.setdefault(note.capture_id, []).append(note)
+    return {
+        capture_id: tuple(sorted(items, key=lambda note: note.frame_seconds))
+        for capture_id, items in grouped.items()
+    }
 
 
 def _render_html(payload: dict[str, object]) -> str:
@@ -1808,6 +1851,37 @@ main.wrap[hidden] { display: none; }
         val.appendChild(el('p', 'dquote', '«' + item.note_evidence + '»'));
       }
       body.appendChild(val);
+    }
+    if (item.visuals && item.visuals.length) {
+      var vsec = el('section', 'dsec block');
+      vsec.appendChild(el('h3', null, 'Дизайн'));
+      item.visuals.forEach(function (v) {
+        var card = el('div', null);
+        card.style.marginBottom = '10px';
+        card.appendChild(el('p', 'hint', v.anchor + (v.grounded ? '' : ' · текст не подтверждён')));
+        if (v.summary) { card.appendChild(el('p', null, v.summary)); }
+        if (v.layout) { card.appendChild(el('p', null, v.layout)); }
+        if (v.components && v.components.length) {
+          var vchips = el('div', 'dtags');
+          v.components.forEach(function (c) { vchips.appendChild(el('span', 'tag', c)); });
+          card.appendChild(vchips);
+        }
+        if (v.palette && v.palette.length) {
+          var vcolors = el('div', 'dtags');
+          v.palette.forEach(function (c) { vcolors.appendChild(el('span', 'tag topic', c)); });
+          card.appendChild(vcolors);
+        }
+        if (v.reusable && v.reusable.length) {
+          var vrul = el('ul', 'limitations');
+          v.reusable.forEach(function (r) { vrul.appendChild(el('li', null, r)); });
+          card.appendChild(vrul);
+        }
+        (v.quotes || []).forEach(function (q) {
+          card.appendChild(el('p', 'dquote', '«' + q + '»'));
+        });
+        vsec.appendChild(card);
+      });
+      body.appendChild(vsec);
     }
     var topics = item.topics || [];
     if (topics.length) {

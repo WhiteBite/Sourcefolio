@@ -1074,6 +1074,7 @@ def _project_obsidian(args: argparse.Namespace) -> int:
         store=store,
         extractions=extractions,
         notes=notes,
+        visual_notes=FileSystemVisualNoteStore(derived_root),
     )
     documents = projection.rebuild()
     overview_documents = ObsidianOverviewProjection(
@@ -1174,6 +1175,7 @@ def _render_ui(args: argparse.Namespace) -> int:
         extractions=FileSystemExtractionRepository(derived_root),
         notes=FileSystemHumanNoteStore(vault_root / "ideas"),
         item_notes=FileSystemItemNoteStore(derived_root),
+        visual_notes=FileSystemVisualNoteStore(derived_root),
         limit=args.limit,
         registry=builder,
     )
@@ -1239,6 +1241,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         extractions=FileSystemExtractionRepository(derived_root),
         notes=FileSystemHumanNoteStore(vault_root / "ideas"),
         item_notes=FileSystemItemNoteStore(derived_root),
+        visual_notes=FileSystemVisualNoteStore(derived_root),
         uri_prefix="/artifacts/",
         registry=builder,
     )
