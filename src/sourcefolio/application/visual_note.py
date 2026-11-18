@@ -212,6 +212,25 @@ def _frame_ocr_text(
     return "\n".join(parts)
 
 
+def visual_note_block(notes: tuple[VisualNote, ...], limit: int = 3) -> str:
+    lines: list[str] = []
+    for note in notes[:limit]:
+        where = (
+            f"slide {note.slide}" if note.slide is not None else f"frame {note.frame_seconds:.1f}s"
+        )
+        parts = [note.summary[:300]]
+        if note.layout:
+            parts.append(f"Layout: {note.layout[:200]}")
+        if note.components:
+            parts.append("Components: " + ", ".join(note.components[:6]))
+        if note.typography:
+            parts.append(f"Typography: {note.typography[:120]}")
+        if note.reusable:
+            parts.append("Reusable: " + "; ".join(note.reusable[:3]))
+        lines.append(f"[{where}] " + " ".join(parts))
+    return "\n".join(lines)
+
+
 class VisualNoteRunner:
     def __init__(
         self,

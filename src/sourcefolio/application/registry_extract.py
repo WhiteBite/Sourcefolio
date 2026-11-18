@@ -28,6 +28,7 @@ from sourcefolio.application.registry_rank import rank_captures
 from sourcefolio.application.repo_catalog import parse_repo_ref
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
 from sourcefolio.application.slugs import slugify
+from sourcefolio.application.visual_note import VisualNoteStore, visual_note_block
 from sourcefolio.domain.common import ActorKind, Provenance, content_id
 from sourcefolio.domain.registry import (
     AnchorField,
@@ -131,6 +132,7 @@ class _FieldTexts:
     ocr: tuple[tuple[str, str], ...]
     caption: tuple[tuple[str, str], ...]
     note: str = ""
+    visual: str = ""
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,7 @@ def _signal_length(texts: _FieldTexts) -> int:
         + sum(len(text.strip()) for _, text in texts.ocr)
         + sum(len(text.strip()) for _, text in texts.caption)
         + len(texts.note.strip())
+        + len(texts.visual.strip())
     )
 
 
@@ -196,6 +199,9 @@ def _build_user_prompt(packet: SourcePacket, project: Project, texts: _FieldText
     if texts.note:
         lines.append("Structured note (agent inference from the same item):")
         lines.append(texts.note)
+    if texts.visual:
+        lines.append("Visual reading of the frames (agent inference):")
+        lines.append(texts.visual)
     lines.append(f"Description: {texts.description}")
     if any(comment.strip() for comment in texts.comments):
         lines.append("Comments:")
@@ -464,6 +470,7 @@ class RegistryExtractor:
         projects: tuple[Project, ...],
         model: str,
         clock: Callable[[], datetime],
+        visual_notes: VisualNoteStore | None = None,
         retry_backoff_seconds: float = 0.0,
         progress: Callable[[str], None] | None = None,
         notes: ItemNoteStore | None = None,
@@ -480,6 +487,7 @@ class RegistryExtractor:
         self._retry_backoff = retry_backoff_seconds
         self._progress = progress
         self._notes = notes
+        self._visual_notes = visual_notes
 
     def run(self, query: RegistryExtractQuery) -> RegistryExtractReport:
         projects = self._selected_projects(query)
@@ -888,6 +896,7 @@ class RegistryExtractor:
             ocr=self._ocr(packet.capture_id, query.max_ocr_kb),
             caption=self._caption(packet, query.max_caption_kb),
             note=self._note(packet.capture_id),
+            visual=self._visual(packet.capture_id),
         )
 
     def _note(self, capture_id: CaptureId) -> str:
@@ -897,6 +906,15 @@ class RegistryExtractor:
         if note is None:
             return ""
         return note_prompt_block(note)
+
+    def _visual(self, capture_id: CaptureId) -> str:
+        if self._visual_notes is None:
+            return ""
+        try:
+            notes = self._visual_notes.for_capture(capture_id)
+        except Exception:
+            return ""
+        return visual_note_block(notes)
 
     def _ocr(self, capture_id: CaptureId, max_ocr_kb: int) -> tuple[tuple[str, str], ...]:
         segments: list[tuple[str, str]] = []

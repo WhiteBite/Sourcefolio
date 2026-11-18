@@ -26,6 +26,7 @@ from sourcefolio.application.llm_text import (
 from sourcefolio.application.ports import SourcePacketRepository
 from sourcefolio.application.registry_rank import rank_captures
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
+from sourcefolio.application.visual_note import VisualNoteStore, visual_note_block
 from sourcefolio.domain.extraction import LocatorKind
 from sourcefolio.domain.source import ArtifactRole, CaptureId, SourceId, SourcePacket
 
@@ -450,7 +451,7 @@ def _ocr_text(
     return _truncate_utf8("\n".join(parts), max_ocr_kb * 1024)
 
 
-def build_item_prompt(packet: SourcePacket, ocr_text: str) -> str:
+def build_item_prompt(packet: SourcePacket, ocr_text: str, visual_text: str = "") -> str:
     saved = saved_index(packet)
     lines = [
         f"URL: {packet.source.canonical_url or 'unknown'}",
@@ -471,6 +472,9 @@ def build_item_prompt(packet: SourcePacket, ocr_text: str) -> str:
     if ocr_text:
         lines.append("OCR text:")
         lines.append(ocr_text)
+    if visual_text:
+        lines.append("Visual reading of the frames (agent inference):")
+        lines.append(visual_text)
     return "\n".join(lines)
 
 
@@ -498,6 +502,7 @@ class ItemNoteRunner:
         notes: ItemNoteStore,
         model: str,
         extractions: ExtractionRepository | None = None,
+        visual_notes: VisualNoteStore | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
         retry_backoff_seconds: float = 0.5,
@@ -509,6 +514,7 @@ class ItemNoteRunner:
         self._notes = notes
         self._model = model
         self._extractions = extractions
+        self._visual_notes = visual_notes
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep or time.sleep
         self._retry_backoff = retry_backoff_seconds
@@ -545,6 +551,22 @@ class ItemNoteRunner:
             previews=tuple(previews[:_DRY_RUN_PREVIEWS]),
             results=tuple(results),
         )
+
+    def _prompt_for(self, packet: SourcePacket, max_ocr_kb: int) -> str:
+        return build_item_prompt(
+            packet,
+            _ocr_text(self._extractions, packet.capture_id, max_ocr_kb),
+            self._visual_text(packet.capture_id),
+        )
+
+    def _visual_text(self, capture_id: CaptureId) -> str:
+        if self._visual_notes is None:
+            return ""
+        try:
+            notes = self._visual_notes.for_capture(capture_id)
+        except Exception:
+            return ""
+        return visual_note_block(notes)
 
     def _cache_model(self, batch_size: int) -> str:
         return self._model if batch_size == 1 else f"{self._model}#batch{batch_size}"
@@ -583,8 +605,7 @@ class ItemNoteRunner:
         outcomes: dict[int, _Processed] = {}
         pending: list[tuple[int, SourcePacket, str, str, str]] = []
         for offset, packet in enumerate(chunk):
-            ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
-            user_prompt = build_item_prompt(packet, ocr_text)
+            user_prompt = self._prompt_for(packet, query.max_ocr_kb)
             key = item_cache_key(packet, user_prompt, model=cache_model)
             fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
             if not query.refresh:
@@ -671,8 +692,7 @@ class ItemNoteRunner:
         query: ItemNoteQuery,
         total: int,
     ) -> _Processed:
-        ocr_text = _ocr_text(self._extractions, packet.capture_id, query.max_ocr_kb)
-        user_prompt = build_item_prompt(packet, ocr_text)
+        user_prompt = self._prompt_for(packet, query.max_ocr_kb)
         key = item_cache_key(packet, user_prompt, model=self._model)
         fingerprint = prompt_fingerprint(SYSTEM_PROMPT, user_prompt, model=self._model)
         cached = None

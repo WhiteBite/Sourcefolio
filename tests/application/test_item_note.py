@@ -538,3 +538,61 @@ def test_item_note_batch_falls_back_when_object_is_missing(tmp_path: Path) -> No
     assert len(client.calls) == 2
     assert report.processed == 2
     assert len(notes.saved) == 2
+
+
+class FakeVisualStore:
+    def __init__(self, note) -> None:
+        self._note = note
+
+    def save(self, note) -> None:
+        raise AssertionError("notes must not be rewritten here")
+
+    def for_frame(self, capture_id, frame_seconds):
+        return None
+
+    def for_capture(self, capture_id):
+        return (self._note,) if capture_id == self._note.capture_id else ()
+
+    def iter_all(self):
+        return (self._note,)
+
+
+def visual_fixture(capture_id):
+    from sourcefolio.domain.visual import VisualNote
+
+    return VisualNote.create(
+        source_id="src_" + "0" * 64,
+        capture_id=capture_id,
+        artifact_id="art_" + "0" * 64,
+        frame_seconds=0.0,
+        model="fake-vision",
+        prompt_fingerprint="fp",
+        created_at=NOW,
+        summary="Две колонки и карточки",
+        layout="Узкий сайдбар слева",
+        components=["sidebar", "card"],
+        typography="sans-serif",
+        reusable=["иконки в узком сайдбаре"],
+    )
+
+
+def test_item_note_prompt_includes_the_visual_reading(tmp_path: Path) -> None:
+    capture_id = add_packet(tmp_path, "one")
+    client = FakeChatClient()
+    item_runner = ItemNoteRunner(
+        packets=FileSystemSourcePacketRepository(tmp_path),
+        client=client,
+        cache=FakeCache(),
+        notes=FakeNoteStore(),
+        model="test-model",
+        clock=lambda: NOW,
+        visual_notes=FakeVisualStore(visual_fixture(capture_id)),
+    )
+
+    report = item_runner.run(ItemNoteQuery(collections=("нейронки",)))
+
+    assert report.processed == 1
+    prompt = client.calls[0][1]
+    assert "Visual reading of the frames" in prompt
+    assert "Узкий сайдбар слева" in prompt
+    assert "иконки в узком сайдбаре" in prompt

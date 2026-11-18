@@ -1104,3 +1104,62 @@ def test_registry_extract_batch_falls_back_when_object_is_missing(tmp_path: Path
     assert report.routes_processed == 2
     assert report.failed == 0
     assert report.verdicts["candidate"] == 2
+
+
+class FakeVisualStore:
+    def __init__(self, note) -> None:
+        self._note = note
+
+    def save(self, note) -> None:
+        raise AssertionError("notes must not be rewritten here")
+
+    def for_frame(self, capture_id, frame_seconds):
+        return None
+
+    def for_capture(self, capture_id):
+        return (self._note,) if capture_id == self._note.capture_id else ()
+
+    def iter_all(self):
+        return (self._note,)
+
+
+def visual_fixture(capture_id):
+    from sourcefolio.domain.visual import VisualNote
+
+    return VisualNote.create(
+        source_id="src_" + "0" * 64,
+        capture_id=capture_id,
+        artifact_id="art_" + "0" * 64,
+        frame_seconds=0.0,
+        model="fake-vision",
+        prompt_fingerprint="fp",
+        created_at=NOW,
+        summary="Две колонки и карточки",
+        layout="Узкий сайдбар слева",
+        components=["sidebar", "card"],
+        typography="sans-serif",
+        reusable=["иконки в узком сайдбаре"],
+    )
+
+
+def test_registry_prompt_includes_the_visual_reading(tmp_path: Path) -> None:
+    packet = add_packet(tmp_path, "one", desc=DESCRIPTION)
+    client = FakeChatClient()
+    extractor_instance = RegistryExtractor(
+        packets=FileSystemSourcePacketRepository(tmp_path),
+        artifacts=FileSystemArtifactStore(tmp_path),
+        extractions=FakeExtractions({}),
+        client=client,
+        cache=FileSystemLlmCache(tmp_path / "derived", namespace="registry-extract"),
+        routes=FileSystemRegistryRouteStore(tmp_path / "derived"),
+        projects=SINGLE,
+        model="test-model",
+        clock=AdvancingClock(),
+        visual_notes=FakeVisualStore(visual_fixture(packet.capture_id)),
+    )
+
+    report = extractor_instance.run(RegistryExtractQuery(projects=SINGLE))
+
+    assert report.failed == 0
+    assert "Visual reading of the frames" in client.prompts[0]
+    assert "Узкий сайдбар слева" in client.prompts[0]

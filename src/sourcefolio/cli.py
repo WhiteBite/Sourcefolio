@@ -1479,6 +1479,7 @@ def _item_note(args: argparse.Namespace) -> int:
         notes=FileSystemItemNoteStore(derived_root),
         model=config.model,
         extractions=FileSystemExtractionRepository(derived_root),
+        visual_notes=FileSystemVisualNoteStore(derived_root),
         progress=_item_note_progress,
     ).run(
         ItemNoteQuery(
@@ -1767,6 +1768,7 @@ def _registry_extract(args: argparse.Namespace) -> int:
         clock=lambda: datetime.now(UTC),
         progress=lambda line: print(line, file=sys.stderr),
         notes=FileSystemItemNoteStore(derived_root),
+        visual_notes=FileSystemVisualNoteStore(derived_root),
     ).run(
         RegistryExtractQuery(
             projects=projects,
