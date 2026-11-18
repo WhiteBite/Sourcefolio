@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "A design reading of one video frame; text claims are grounded separately.",
+  "description": "A design reading of one still; text claims are grounded separately.",
   "properties": {
     "artifact_id": {
       "pattern": "^art_[0-9a-f]{64}$",
@@ -121,10 +121,6 @@
       "default": "",
       "title": "Typography",
       "type": "string"
-    },
-    "visual_note_id": {
-      "title": "Visual Note Id",
-      "type": "string"
     }
   },
   "required": [
@@ -135,8 +131,7 @@
     "model",
     "prompt_fingerprint",
     "created_at",
-    "summary",
-    "visual_note_id"
+    "summary"
   ],
   "title": "VisualNote",
   "type": "object"

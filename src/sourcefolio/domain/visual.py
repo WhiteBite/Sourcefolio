@@ -3,14 +3,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue
 
-from sourcefolio.domain.common import (
-    ContractModel,
-    NonEmptyStr,
-    UtcDateTime,
-    content_id,
-)
+from sourcefolio.domain.common import ContractModel, NonEmptyStr, UtcDateTime
 from sourcefolio.domain.source import ArtifactId, CaptureId, SourceId
 
 
@@ -39,16 +34,7 @@ class VisualNoteContent(ContractModel):
 
 
 class VisualNote(VisualNoteContent):
-    """A design reading of one video frame; text claims are grounded separately."""
-
-    visual_note_id: str
-
-    @model_validator(mode="after")
-    def id_matches_content(self) -> VisualNote:
-        expected = content_id("vn", self.model_dump(mode="json", exclude={"visual_note_id"}))
-        if self.visual_note_id != expected:
-            raise ValueError("visual_note_id does not match visual note content")
-        return self
+    """A design reading of one still; text claims are grounded separately."""
 
     @classmethod
     def create(
@@ -93,13 +79,11 @@ class VisualNote(VisualNoteContent):
             grounded=grounded,
             limitations=limitations,
         )
-        payload = content.model_dump(mode="json")
-        return cls(visual_note_id=content_id("vn", payload), **payload)
+        return cls(**content.model_dump(mode="json"))
 
     def to_payload(self) -> dict[str, JsonValue]:
         return {
             "schema_version": self.schema_version,
-            "visual_note_id": self.visual_note_id,
             "source_id": self.source_id,
             "capture_id": self.capture_id,
             "artifact_id": self.artifact_id,
@@ -126,7 +110,6 @@ class VisualNote(VisualNoteContent):
         if not isinstance(created_at, str):
             raise ValueError("visual note has no created_at")
         return cls(
-            visual_note_id=_as_str(payload.get("visual_note_id")),
             source_id=_as_str(payload.get("source_id")),
             capture_id=_as_str(payload.get("capture_id")),
             artifact_id=_as_str(payload.get("artifact_id")),
