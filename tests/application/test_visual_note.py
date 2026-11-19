@@ -299,3 +299,61 @@ def test_visual_note_reads_slideshow_images(tmp_path: Path) -> None:
     assert store.saved[1].grounded is False
     assert store.saved[0].artifact_id != store.saved[1].artifact_id
     assert store.saved[0].capture_id == packet.capture_id
+
+
+def _fallback_runner(
+    root: Path,
+    primary: FakeVision,
+    fallback: FakeVision | None,
+    frames: FakeFrames,
+    store: FakeStore,
+) -> VisualNoteRunner:
+    return VisualNoteRunner(
+        packets=FileSystemSourcePacketRepository(root),
+        artifacts=FileSystemArtifactStore(root),
+        frames=frames,
+        vision=primary,
+        notes=store,
+        model="primary-model",
+        fallback_vision=fallback,
+        fallback_model="fallback-model" if fallback is not None else None,
+        clock=lambda: NOW,
+        sleep=lambda _seconds: None,
+    )
+
+
+def test_visual_note_falls_back_to_a_second_model(tmp_path: Path) -> None:
+    add_video_packet(tmp_path, "one")
+    primary = FakeVision(fail=True)
+    fallback = FakeVision()
+    frames = FakeFrames((Frame(0.0, 5.0, b"jpeg-1"),))
+    store = FakeStore()
+    instance = _fallback_runner(tmp_path, primary, fallback, frames, store)
+
+    report = instance.run(VisualNoteQuery(collections=("design",)))
+
+    assert report.created == 1
+    assert report.failed == 0
+    assert store.saved[0].model == "fallback-model"
+    assert fallback.calls == 1
+
+    again = instance.run(VisualNoteQuery(collections=("design",)))
+
+    assert again.skipped == 1
+    assert fallback.calls == 1
+
+
+def test_visual_note_reports_both_models_failing(tmp_path: Path) -> None:
+    add_video_packet(tmp_path, "one")
+    primary = FakeVision(fail=True)
+    fallback = FakeVision(fail=True)
+    frames = FakeFrames((Frame(0.0, 5.0, b"jpeg-1"),))
+    store = FakeStore()
+
+    report = _fallback_runner(tmp_path, primary, fallback, frames, store).run(
+        VisualNoteQuery(collections=("design",))
+    )
+
+    assert report.failed == 1
+    assert store.saved == []
+    assert "fallback fallback-model" in (report.results[0].error or "")

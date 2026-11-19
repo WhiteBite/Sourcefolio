@@ -2425,6 +2425,19 @@ def _visual_note(args: argparse.Namespace) -> int:
         ),
         notes=FileSystemVisualNoteStore(derived_root),
         model=config.model,
+        fallback_vision=(
+            OpenAIVisionClient(
+                OpenAIVisionConfig(
+                    base_url=config.base_url,
+                    api_key=config.api_key,
+                    model=args.fallback_model,
+                    max_tokens=args.max_tokens,
+                )
+            )
+            if args.fallback_model
+            else None
+        ),
+        fallback_model=args.fallback_model,
         extractions=FileSystemExtractionRepository(derived_root),
         progress=_item_note_progress,
     ).run(
@@ -2541,6 +2554,7 @@ def _build_parser() -> argparse.ArgumentParser:
     visual_note.add_argument("--api-key")
     visual_note.add_argument("--model")
     visual_note.add_argument("--max-tokens", type=int, default=1500)
+    visual_note.add_argument("--fallback-model")
     visual_note.set_defaults(handler=_visual_note)
 
     inspect = subcommands.add_parser(

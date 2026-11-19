@@ -242,6 +242,8 @@ class VisualNoteRunner:
         vision: VisionClient,
         notes: VisualNoteStore,
         model: str,
+        fallback_vision: VisionClient | None = None,
+        fallback_model: str | None = None,
         extractions: ExtractionRepository | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
@@ -254,6 +256,8 @@ class VisualNoteRunner:
         self._vision = vision
         self._notes = notes
         self._model = model
+        self._fallback_vision = fallback_vision
+        self._fallback_model = fallback_model
         self._extractions = extractions
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleep = sleep or time.sleep
@@ -323,7 +327,7 @@ class VisualNoteRunner:
                     existing = None
             if (
                 existing is not None
-                and existing.model == self._model
+                and existing.model in self._accepted_models()
                 and existing.prompt_fingerprint == self._fingerprint
             ):
                 reused += 1
@@ -333,12 +337,12 @@ class VisualNoteRunner:
                     preview = (SYSTEM_PROMPT, f"frame at {frame.start_seconds:.1f}s")
                 created_notes += 1
                 continue
-            text, describe_error = self._describe(frame)
-            if text is None:
+            text, used_model, describe_error = self._describe(frame)
+            if text is None or used_model is None:
                 failures += 1
                 last_error = describe_error or last_error
                 continue
-            note, dropped = self._build_note(packet, artifact, frame, slide, text)
+            note, dropped = self._build_note(packet, artifact, frame, slide, text, used_model)
             if note is None:
                 failures += 1
                 continue
@@ -404,14 +408,28 @@ class VisualNoteRunner:
             )
         return stills, None
 
-    def _describe(self, frame: Frame) -> tuple[str | None, str | None]:
+    def _accepted_models(self) -> tuple[str, ...]:
+        if self._fallback_model is None:
+            return (self._model,)
+        return (self._model, self._fallback_model)
+
+    def _describe(self, frame: Frame) -> tuple[str | None, str | None, str | None]:
+        text, error = self._attempt(self._vision, frame)
+        if text is not None:
+            return text, self._model, None
+        if self._fallback_vision is None or self._fallback_model is None:
+            return None, None, error
+        fallback_text, fallback_error = self._attempt(self._fallback_vision, frame)
+        if fallback_text is not None:
+            return fallback_text, self._fallback_model, None
+        return None, None, f"{error}; fallback {self._fallback_model}: {fallback_error}"
+
+    def _attempt(self, client: VisionClient, frame: Frame) -> tuple[str | None, str | None]:
         error: str | None = None
         for attempt in range(_MAX_ATTEMPTS):
             try:
                 return (
-                    self._vision.describe(
-                        frame.image, media_type="image/jpeg", prompt=SYSTEM_PROMPT
-                    ),
+                    client.describe(frame.image, media_type="image/jpeg", prompt=SYSTEM_PROMPT),
                     None,
                 )
             except Exception as exc:
@@ -427,6 +445,7 @@ class VisualNoteRunner:
         frame: Frame,
         slide: int | None,
         text: str,
+        model: str,
     ) -> tuple[VisualNote | None, int]:
         try:
             payload = extract_json_object(text)
@@ -456,7 +475,7 @@ class VisualNoteRunner:
             artifact_id=artifact.artifact_id,
             frame_seconds=frame.start_seconds,
             slide=slide,
-            model=self._model,
+            model=model,
             prompt_fingerprint=self._fingerprint,
             created_at=self._clock(),
             summary=summary,
