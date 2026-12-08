@@ -5,6 +5,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
+from typing import Protocol
 
 from pydantic import JsonValue
 
@@ -18,13 +19,14 @@ from sourcefolio.application.projection_ports import HumanNoteReader, Projection
 from sourcefolio.application.projection_types import GeneratedDocument
 from sourcefolio.application.registry_queue import RegistryQueue, RegistryQueueBuilder
 from sourcefolio.application.saved_index import saved_index, saved_int, saved_str
+from sourcefolio.application.ui_tokens import render_tokens
 from sourcefolio.application.visual_note import VisualNoteStore
 from sourcefolio.domain.extraction import ExtractionRecord
 from sourcefolio.domain.source import ArtifactRef, CaptureStatus, SourcePacket
 from sourcefolio.domain.visual import VisualNote
 
 _SCHEMA_VERSION = "sourcefolio-ui/v1"
-_GENERATOR_VERSION = "5"
+_GENERATOR_VERSION = "6"
 _MAX_TITLE_CHARS = 80
 _NOTE_PREVIEW_CHARS = 120
 _MAX_EXCERPTS = 3
@@ -39,6 +41,39 @@ _EMPTY_ANNOTATION: dict[str, str | None] = {
     "status": None,
     "note_preview": None,
 }
+
+
+class ProjectMatchLike(Protocol):
+    @property
+    def project_id(self) -> str: ...
+
+    @property
+    def fit(self) -> str: ...
+
+    @property
+    def feature(self) -> str: ...
+
+    @property
+    def why(self) -> str: ...
+
+    @property
+    def signal(self) -> str: ...
+
+
+class SourceClassificationLike(Protocol):
+    @property
+    def source_id(self) -> str: ...
+
+    @property
+    def matches(self) -> tuple[ProjectMatchLike, ...]: ...
+
+
+class ClassificationReaderLike(Protocol):
+    def for_source(self, source_id: str) -> SourceClassificationLike: ...
+
+    def source_ids_for_project(
+        self, project_id: str, *, min_fit: str = "low"
+    ) -> frozenset[str]: ...
 
 
 def _artifact_view(
@@ -268,6 +303,8 @@ class UiViewProjection:
         uri_prefix: str = "",
         registry: RegistryQueueBuilder | None = None,
         visual_notes: VisualNoteStore | None = None,
+        classification: ClassificationReaderLike | None = None,
+        projects: Mapping[str, str] | None = None,
     ) -> None:
         if limit is not None and limit < 1:
             raise ValueError("limit must be at least 1")
@@ -282,6 +319,25 @@ class UiViewProjection:
         self._uri_prefix = uri_prefix
         self._registry = registry
         self._visual_notes = visual_notes
+        self._classification = classification
+        self._projects = dict(projects) if projects is not None else {}
+
+    def _project_matches_view(self, source_id: str) -> list[dict[str, object]]:
+        if self._classification is None:
+            return []
+        matches: list[dict[str, object]] = []
+        for match in self._classification.for_source(source_id).matches:
+            matches.append(
+                {
+                    "project_id": match.project_id,
+                    "name": self._projects.get(match.project_id, match.project_id),
+                    "fit": match.fit,
+                    "feature": match.feature,
+                    "why": match.why,
+                    "signal": match.signal,
+                }
+            )
+        return matches
 
     def rebuild(self) -> int:
         payload = self._build_payload()
@@ -399,25 +455,30 @@ class UiViewProjection:
         visuals: dict[str, tuple[VisualNote, ...]] = (
             _grouped(self._visual_notes.iter_all()) if self._visual_notes is not None else {}
         )
+        extraction_records: dict[str, tuple[ExtractionRecord, ...]] = (
+            {
+                packet.capture_id: tuple(self._extractions.iter_for_capture(packet.capture_id))
+                for packet in packets
+            }
+            if self._extractions is not None
+            else {}
+        )
         items: list[dict[str, object]] = []
         status_counts: Counter[str] = Counter()
         collection_counts: Counter[str] = Counter()
         for packet in packets:
-            records = (
-                tuple(self._extractions.iter_for_capture(packet.capture_id))
-                if self._extractions is not None
-                else ()
-            )
+            records = extraction_records.get(packet.capture_id, ())
             annotation = annotations.get(packet.source_id, _EMPTY_ANNOTATION)
-            items.append(
-                self._item_view(
-                    packet,
-                    records,
-                    annotation,
-                    notes.get(packet.capture_id),
-                    visuals.get(packet.capture_id, ()),
-                )
+            item = self._item_view(
+                packet,
+                records,
+                annotation,
+                notes.get(packet.capture_id),
+                visuals.get(packet.capture_id, ()),
             )
+            if self._classification is not None:
+                item["projects"] = self._project_matches_view(packet.source_id)
+            items.append(item)
             status_counts[packet.status.value] += 1
             for collection in packet.collections:
                 collection_counts[collection.name] += 1
@@ -443,6 +504,11 @@ class UiViewProjection:
         }
         if self._registry is not None:
             payload["registry"] = registry_view(self._registry.build())
+        if self._classification is not None:
+            payload["projects"] = [
+                {"project_id": project_id, "name": name}
+                for project_id, name in sorted(self._projects.items())
+            ]
         return payload
 
 
@@ -474,7 +540,8 @@ def _grouped(notes: tuple[VisualNote, ...]) -> dict[str, tuple[VisualNote, ...]]
 
 def _render_html(payload: dict[str, object]) -> str:
     data = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
-    return _HTML_TEMPLATE.replace("__SOURCEFOLIO_DATA__", data)
+    html = _HTML_TEMPLATE.replace("__SOURCEFOLIO_DATA__", data)
+    return html.replace("__UI_THEME__", render_tokens())
 
 
 _HTML_TEMPLATE = """
@@ -486,56 +553,7 @@ _HTML_TEMPLATE = """
 <title>Sourcefolio — архив источников</title>
 <link rel="icon" href="data:,">
 <style>
-:root {
-  --bg: #f5f5f2;
-  --surface: #ffffff;
-  --surface-2: #efefe9;
-  --border: #e6e6df;
-  --border-strong: #d4d4cb;
-  --text: #1a1a17;
-  --text-muted: #61615a;
-  --text-faint: #94948b;
-  --accent: #4f46e5;
-  --accent-soft: #edecfd;
-  --complete: #15803d;
-  --complete-soft: #e3f4e8;
-  --partial: #b45309;
-  --partial-soft: #fbeed6;
-  --drop: #b91c1c;
-  --drop-soft: #fdeaea;
-  --c0: #4f46e5; --c1: #0d9488; --c2: #b45309; --c3: #be185d;
-  --c4: #7c3aed; --c5: #047857; --c6: #0369a1; --c7: #a16207;
-  --r-sm: 8px;
-  --r: 14px;
-  --shadow: 0 1px 2px rgba(20,20,18,.05), 0 6px 18px rgba(20,20,18,.06);
-  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
-  --serif: Georgia, "Times New Roman", serif;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101010;
-    --surface: #1a1a18;
-    --surface-2: #232320;
-    --border: #2b2b27;
-    --border-strong: #3c3c36;
-    --text: #ecece5;
-    --text-muted: #a4a49a;
-    --text-faint: #76766c;
-    --accent: #8f96ff;
-    --accent-soft: #1e2140;
-    --complete: #6ee7a0;
-    --complete-soft: #16301f;
-    --partial: #f0b866;
-    --partial-soft: #33260f;
-    --drop: #f28b8b;
-    --drop-soft: #3a1212;
-    --c0: #8f96ff; --c1: #2dd4bf; --c2: #f0b866; --c3: #f472b6;
-    --c4: #a78bfa; --c5: #34d399; --c6: #38bdf8; --c7: #facc15;
-    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 22px rgba(0,0,0,.45);
-  }
-}
+__UI_THEME__
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
@@ -555,9 +573,10 @@ body.drawer-open { overflow: hidden; }
 }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-mark {
-  width: 34px; height: 34px; border-radius: 9px;
-  background: var(--text); color: var(--bg);
-  display: grid; place-items: center; font-weight: 700; font-size: 12px;
+  width: 30px; height: 30px; border-radius: 8px;
+  background: var(--accent-muted-1); border: 1px solid var(--accent-muted-3);
+  color: var(--accent-strong); font-weight: 700; font-size: 12px;
+  display: grid; place-items: center; letter-spacing: .02em;
 }
 h1 { font-family: var(--serif); font-size: 17px; margin: 0; font-weight: 600; }
 .sub { margin: 1px 0 0; color: var(--text-muted); font-size: 11.5px; }
@@ -572,6 +591,52 @@ h1 { font-family: var(--serif); font-size: 17px; margin: 0; font-weight: 600; }
   background: var(--surface); color: var(--text);
 }
 .search input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.workbench {
+  max-width: 980px; margin: 8px auto 0; padding: 0 0 30px;
+}
+.workbench h2 {
+  font-family: var(--serif); font-size: 22px; margin: 6px 0 4px; font-weight: 600;
+}
+.searchbox { display: flex; gap: 8px; margin: 13px 0 10px; }
+.searchbox input {
+  flex: 1 1 auto; min-width: 180px; padding: 9px 12px; font: inherit; font-size: 14px;
+  border: 1px solid var(--border-strong); border-radius: 9px;
+  background: var(--surface); color: var(--text);
+}
+.searchbox input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sresults { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.sresult, .ask-panel {
+  border: 1px solid var(--border); border-radius: var(--r);
+  background: var(--surface); padding: 12px 14px;
+}
+.sresult-head { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; }
+.srank {
+  color: var(--accent); font-family: var(--mono); font-size: 12px; font-weight: 700;
+}
+.stitle { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.smeta, .sarts {
+  display: flex; gap: 8px; flex-wrap: wrap; margin-top: 5px;
+  color: var(--text-faint); font-size: 11.5px;
+}
+.ssnippet { margin: 8px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.45; }
+.sactions { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 9px; }
+.sarts a { color: var(--accent); font-family: var(--mono); font-size: 10.5px; }
+.ask-panel { margin-top: 11px; border-color: var(--accent-muted-3); }
+.ask-panel[hidden] { display: none; }
+.ask-status {
+  display: inline-flex; margin-bottom: 7px; padding: 2px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 650;
+}
+.ask-answer { margin: 0 0 9px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; }
+.ask-cite {
+  border-top: 1px solid var(--border); padding: 8px 0 2px; margin-top: 7px;
+}
+.ask-cite p { margin: 3px 0; color: var(--text-muted); font-size: 12.5px; }
+.ask-limits { margin: 8px 0 0; padding-left: 17px; color: var(--text-faint); font-size: 11.5px; }
+.search-empty {
+  padding: 34px 12px; text-align: center; color: var(--text-faint);
+  border: 1px dashed var(--border-strong); border-radius: var(--r); background: var(--surface);
+}
 .vswitch {
   display: inline-flex; gap: 2px; padding: 2px; flex-shrink: 0;
   border: 1px solid var(--border); border-radius: 999px; background: var(--surface);
@@ -581,7 +646,10 @@ h1 { font-family: var(--serif); font-size: 17px; margin: 0; font-weight: 600; }
   border: none; background: transparent; color: var(--text-muted); cursor: pointer;
 }
 .vswitch button:hover { color: var(--text); }
-.vswitch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+.vswitch button[aria-pressed="true"] {
+  background: var(--accent-muted-2); color: var(--accent-contrast);
+  border: 1px solid var(--accent-muted-3);
+}
 main.wrap { padding-top: 12px; padding-bottom: 80px; }
 main.wrap[hidden] { display: none; }
 .chipbar { display: flex; gap: 7px; flex-wrap: wrap; padding: 2px 0 10px; }
@@ -630,6 +698,10 @@ main.wrap[hidden] { display: none; }
 .tstat.done .sw { background: var(--accent); }
 .tstat.inbox .sw { background: var(--partial); }
 .triage-hint { font-size: 11.5px; color: var(--text-faint); font-family: var(--mono); }
+.chip:focus-visible, .tstat:focus-visible, .vswitch button:focus-visible,
+.tbtn:focus-visible, .btn:focus-visible, .show-more:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 .pmeta {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px;
   font-size: 11px; color: var(--text-faint);
@@ -645,7 +717,29 @@ main.wrap[hidden] { display: none; }
 .pfit.medium {
   color: var(--partial); background: var(--partial-soft); border-color: var(--partial);
 }
-.pfit.low { color: var(--text-faint); }
+.pfit.low { color: var(--text-muted); border-color: var(--border-strong); }
+.pbadges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+.pbadges .pfit { cursor: default; }
+.orow { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; margin-top: 8px; }
+.ostar {
+  border: none; background: none; padding: 1px 3px; line-height: 1;
+  color: var(--text-faint); font-size: 19px; cursor: pointer; font-family: inherit;
+}
+.ostar.on { color: var(--partial); }
+.ostar:hover { color: var(--text); }
+.ostar.on:hover { color: var(--partial); }
+.ostar:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.orating-note { font-size: 11px; color: var(--text-faint); margin-left: 4px; }
+.oinput {
+  font: inherit; font-size: 12.5px; padding: 6px 9px; margin-top: 8px; width: 100%;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--bg); color: var(--text);
+}
+.oinput:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.psources-head { margin: 18px 0 8px; font-size: 13px; letter-spacing: .02em;
+  color: var(--text-muted); }
+.psources-head[hidden] { display: none; }
+.psrc .pmeta { margin-top: 8px; }
 .obadge { font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px; }
 .obadge.accepted { color: var(--complete); background: var(--complete-soft); }
 .obadge.rejected { color: var(--drop); background: var(--drop-soft); }
@@ -677,10 +771,10 @@ main.wrap[hidden] { display: none; }
   cursor: pointer;
 }
 .card:hover {
-  border-color: var(--border-strong); box-shadow: var(--shadow);
+  border-color: var(--accent-muted-4); box-shadow: var(--shadow), var(--glow);
   transform: translateY(-1px);
 }
-.card:focus-within { border-color: var(--border-strong); }
+.card:focus-within { border-color: var(--accent-muted-4); }
 .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .thumb {
   position: relative; aspect-ratio: 16 / 9; width: 100%;
@@ -706,11 +800,11 @@ main.wrap[hidden] { display: none; }
   position: absolute; left: 8px; bottom: 8px;
   font-size: 10px; font-weight: 600; letter-spacing: .03em;
   padding: 2px 7px; border-radius: 6px;
-  background: rgba(0,0,0,.55); color: #fff; backdrop-filter: blur(3px);
+  background: var(--backdrop); color: var(--text); backdrop-filter: blur(3px);
 }
 .status-dot {
   position: absolute; right: 8px; top: 8px; width: 9px; height: 9px;
-  border-radius: 50%; box-shadow: 0 0 0 2px rgba(0,0,0,.25);
+  border-radius: 50%; box-shadow: 0 0 0 2px var(--dot-ring);
 }
 .status-dot.keep { background: var(--complete); }
 .status-dot.done { background: var(--accent); }
@@ -769,7 +863,7 @@ main.wrap[hidden] { display: none; }
 .card.has-dot .side { top: 24px; }
 .icon-btn {
   width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
-  background: rgba(0,0,0,.5); color: #fff; text-decoration: none;
+  background: var(--backdrop); color: var(--text); text-decoration: none;
   backdrop-filter: blur(3px); border: none; cursor: pointer; padding: 0;
 }
 .icon-btn:hover { background: var(--accent); }
@@ -783,7 +877,7 @@ main.wrap[hidden] { display: none; }
 .show-more:hover { border-color: var(--accent); }
 .show-more[hidden] { display: none; }
 .backdrop {
-  position: fixed; inset: 0; z-index: 40; background: rgba(20,20,18,.34);
+  position: fixed; inset: 0; z-index: 40; background: var(--backdrop-dim);
   animation: fade .16s ease;
 }
 .backdrop[hidden] { display: none; }
@@ -797,7 +891,7 @@ main.wrap[hidden] { display: none; }
   display: flex; flex-direction: column;
   width: 46vw; min-width: 380px; max-width: 560px; height: 100vh;
   background: var(--surface); border-left: 1px solid var(--border-strong);
-  box-shadow: -10px 0 36px rgba(20,20,18,.16);
+  box-shadow: var(--drawer-shadow);
   animation: slide .18s ease;
 }
 .drawer[hidden] { display: none; }
@@ -850,8 +944,13 @@ main.wrap[hidden] { display: none; }
   color: var(--text); font: inherit; font-size: 12.5px; text-decoration: none; cursor: pointer;
 }
 .btn:hover { border-color: var(--accent); }
-.btn.primary { background: var(--text); border-color: var(--text); color: var(--bg); }
-.btn.primary:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary {
+  background: var(--accent); border-color: var(--accent); color: var(--accent-on);
+  box-shadow: var(--shadow-hard);
+}
+.btn.primary:hover {
+  background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-on);
+}
 .btn svg { width: 14px; height: 14px; }
 .triage-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
 .tbtn {
@@ -927,7 +1026,9 @@ main.wrap[hidden] { display: none; }
   border: 1px solid var(--border); border-radius: var(--r-sm);
   overflow: hidden; background: var(--surface-2);
 }
-.art-media { display: block; width: 100%; max-height: 170px; object-fit: cover; background: #000; }
+.art-media {
+  display: block; width: 100%; max-height: 170px; object-fit: cover; background: var(--bg);
+}
 .art-meta { padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }
 .art-role { font-size: 11.5px; font-weight: 600; }
 .art-sub { font-size: 10.5px; color: var(--text-faint); font-family: var(--mono); }
@@ -965,6 +1066,8 @@ main.wrap[hidden] { display: none; }
     <div class="vswitch" id="view-switch" role="group" aria-label="Представление">
       <button type="button" id="v-archive" data-view="archive"
         aria-pressed="true">Архив</button>
+      <button type="button" id="v-search" data-view="search"
+        aria-pressed="false">Поиск</button>
       <button type="button" id="v-projects" data-view="projects"
         aria-pressed="false">Проекты</button>
     </div>
@@ -1011,6 +1114,9 @@ main.wrap[hidden] { display: none; }
         <option value="undescribed">без описания</option>
       </select>
     </label>
+    <label id="f-project-wrap" hidden>Проект
+      <select id="f-project"><option value="">Любые</option></select>
+    </label>
     <label>Сортировка
       <select id="f-sort">
         <option value="post-desc">сначала свежие посты</option>
@@ -1036,6 +1142,41 @@ main.wrap[hidden] { display: none; }
   <div id="grid" class="grid"></div>
   <button id="show-more" class="show-more" hidden></button>
 </main>
+<main class="wrap" id="view-search" hidden>
+  <section class="workbench" aria-labelledby="search-title">
+    <h2 id="search-title">Поиск и ответы по архиву</h2>
+    <p class="hint">Детерминированный лексический поиск по packet metadata,
+      текстовым артефактам и derived OCR/ASR. Оценка — только релевантность,
+      не доверие.</p>
+    <div class="searchbox">
+      <input id="s-query" type="search" autocomplete="off"
+        placeholder="Запрос по всему архиву…">
+      <button type="button" class="btn primary" id="s-submit">Найти</button>
+      <button type="button" class="btn" id="s-ask">Спросить</button>
+    </div>
+    <div class="filters">
+      <label>Коллекция
+        <select id="s-collection"><option value="">Любые</option></select>
+      </label>
+      <label>Тип
+        <select id="s-kind"><option value="">Любые</option></select>
+      </label>
+      <label>Статус
+        <select id="s-status">
+          <option value="">Любые</option>
+          <option value="complete">полные</option>
+          <option value="partial">частичные</option>
+        </select>
+      </label>
+      <label id="s-project-wrap" hidden>Проект
+        <select id="s-project"><option value="">Любые</option></select>
+      </label>
+      <span class="result-count" id="s-count"></span>
+    </div>
+    <div id="ask-panel" class="ask-panel" hidden></div>
+    <div id="s-results" class="sresults"></div>
+  </section>
+</main>
 <main class="wrap" id="view-projects" hidden>
   <div class="filters">
     <label>Проект
@@ -1047,6 +1188,8 @@ main.wrap[hidden] { display: none; }
     <span class="result-count" id="p-result-count"></span>
   </div>
   <div id="p-grid" class="grid"></div>
+  <h3 class="psources-head" id="p-sources-head" hidden>Источники проекта</h3>
+  <div id="p-sources" class="grid"></div>
 </main>
 <div id="backdrop" class="backdrop" hidden></div>
 <aside id="drawer" class="drawer" role="dialog" aria-modal="true" hidden></aside>
@@ -1083,11 +1226,27 @@ main.wrap[hidden] { display: none; }
   var summary = document.getElementById('summary');
   var viewSwitch = document.getElementById('view-switch');
   var viewArchive = document.getElementById('view-archive');
+  var viewSearch = document.getElementById('view-search');
   var viewProjects = document.getElementById('view-projects');
+  var sQuery = document.getElementById('s-query');
+  var sSubmit = document.getElementById('s-submit');
+  var sAsk = document.getElementById('s-ask');
+  var sCollection = document.getElementById('s-collection');
+  var sKind = document.getElementById('s-kind');
+  var sStatus = document.getElementById('s-status');
+  var sCount = document.getElementById('s-count');
+  var sResults = document.getElementById('s-results');
+  var askPanel = document.getElementById('ask-panel');
   var pProject = document.getElementById('p-project');
   var pShowLow = document.getElementById('p-show-low');
   var pGrid = document.getElementById('p-grid');
   var pResultCount = document.getElementById('p-result-count');
+  var pSources = document.getElementById('p-sources');
+  var pSourcesHead = document.getElementById('p-sources-head');
+  var fProject = document.getElementById('f-project');
+  var fProjectWrap = document.getElementById('f-project-wrap');
+  var sProject = document.getElementById('s-project');
+  var sProjectWrap = document.getElementById('s-project-wrap');
 
   var KIND_LABELS = {
     video: 'видео', slideshow: 'слайдшоу', web_page: 'страница',
@@ -1112,6 +1271,15 @@ main.wrap[hidden] { display: none; }
     { status: 'rejected', label: 'Отклонить', cls: 'rej' },
     { status: 'inbox', label: '\u0412 инбокс', cls: 'inbox' }
   ];
+  var OUTCOME_KINDS = [
+    { kind: 'watched', label: 'Посмотрел' },
+    { kind: 'abandoned', label: 'Бросил' }
+  ];
+  var OUTCOME_KIND_LABELS = {
+    watched: 'посмотрел', abandoned: 'бросил', used: 'использовал',
+    rejected: 'отклонил', validated: 'проверил'
+  };
+  var FIT_ORDER = { high: 0, medium: 1, low: 2 };
   var MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль',
     'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
   var STATUS_ORDER = { '': 0, inbox: 1, keep: 2, done: 3, drop: 4 };
@@ -1131,7 +1299,7 @@ main.wrap[hidden] { display: none; }
   };
 
   var state = { shown: CHUNK, openId: null, list: [], index: -1, candidateId: null,
-    view: 'archive', projectId: null };
+    view: 'archive', projectId: null, searchQuery: '' };
   var cards = {};
   var chipEls = [];
 
@@ -1393,6 +1561,8 @@ main.wrap[hidden] { display: none; }
       }
       body.appendChild(tags);
     }
+    var pmatches = itemMatches(item);
+    if (pmatches.length) { body.appendChild(projectBadges(pmatches, 3)); }
     if (!item.described) { body.appendChild(el('span', 'nd-badge', 'не описано')); }
     else if (item.needs_media) { body.appendChild(el('span', 'nd-badge', 'нужны медиа')); }
     if (ann.why_saved) { body.appendChild(el('p', 'why', ann.why_saved)); }
@@ -1453,6 +1623,54 @@ main.wrap[hidden] { display: none; }
       }
     }
     return null;
+  }
+
+  function classifProjects() {
+    if (data.projects && data.projects.length) { return data.projects; }
+    var seen = {};
+    var out = [];
+    data.items.forEach(function (it) {
+      (it.projects || []).forEach(function (m) {
+        if (!seen[m.project_id]) {
+          seen[m.project_id] = true;
+          out.push({ project_id: m.project_id, name: m.name || m.project_id });
+        }
+      });
+    });
+    return out;
+  }
+
+  function projectName(id) {
+    var list = classifProjects();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].project_id === id) { return list[i].name; }
+    }
+    return id;
+  }
+
+  function itemMatches(item) { return item.projects || []; }
+
+  function hasClassification() {
+    if (data.projects) { return true; }
+    for (var i = 0; i < data.items.length; i++) {
+      if (data.items[i].projects) { return true; }
+    }
+    return false;
+  }
+
+  function projectBadges(matches, limit) {
+    var row = el('div', 'pbadges');
+    matches.slice(0, limit || 3).forEach(function (m) {
+      var badge = el('span', 'pfit ' + m.fit, m.name || projectName(m.project_id));
+      badge.title = m.project_id + ' · фит: ' + fitLabel(m.fit) +
+        (m.feature ? ' · ' + m.feature : '') + (m.why ? ' — ' + m.why : '') +
+        (m.signal ? ' · ' + m.signal : '');
+      row.appendChild(badge);
+    });
+    if (matches.length > (limit || 3)) {
+      row.appendChild(el('span', 'tag more', '+' + (matches.length - (limit || 3))));
+    }
+    return row;
   }
 
   function candidatesForSource(sourceId) {
@@ -1519,6 +1737,7 @@ main.wrap[hidden] { display: none; }
       pGrid.appendChild(el('p', 'empty',
         'Пока нет кандидатов. Запустите sourcefolio registry-extract, затем registry-build.'));
       pResultCount.textContent = '0 кандидатов';
+      renderProjectSources();
       return;
     }
     if (!candidates.length) {
@@ -1536,28 +1755,299 @@ main.wrap[hidden] { display: none; }
     var hidden = all.length - candidates.length;
     pResultCount.textContent = 'Кандидатов: ' + candidates.length +
       (hidden ? ' (скрыто ' + hidden + ' low)' : '');
+    renderProjectSources();
+  }
+
+  function projectSourceEntries() {
+    if (!state.projectId || !hasClassification()) { return []; }
+    var out = [];
+    data.items.forEach(function (it) {
+      itemMatches(it).forEach(function (m) {
+        if (m.project_id === state.projectId) { out.push({ item: it, match: m }); }
+      });
+    });
+    out.sort(function (a, b) {
+      var fa = FIT_ORDER[a.match.fit] != null ? FIT_ORDER[a.match.fit] : 3;
+      var fb = FIT_ORDER[b.match.fit] != null ? FIT_ORDER[b.match.fit] : 3;
+      if (fa !== fb) { return fa - fb; }
+      return COLLATOR.compare(a.item.display_title, b.item.display_title);
+    });
+    return out;
+  }
+
+  function buildProjectSourceCard(item, match) {
+    var card = el('article', 'card psrc');
+    var body = el('div', 'body');
+    body.appendChild(el('h2', 'title', item.display_title));
+    var meta = el('div', 'pmeta');
+    meta.appendChild(el('span', 'pfit ' + match.fit, 'фит: ' + fitLabel(match.fit)));
+    if (match.feature) { meta.appendChild(el('span', 'tag', match.feature)); }
+    if (match.signal) { meta.appendChild(el('span', 'pcount', match.signal)); }
+    body.appendChild(meta);
+    if (match.why) { body.appendChild(el('p', 'pwhy', match.why)); }
+    card.appendChild(body);
+    card.tabIndex = 0;
+    card.addEventListener('click', function () { openDrawer(item.source_id); });
+    card.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openDrawer(item.source_id);
+      }
+    });
+    return card;
+  }
+
+  function renderProjectSources() {
+    pSources.textContent = '';
+    if (!hasClassification()) {
+      pSourcesHead.hidden = true;
+      return;
+    }
+    pSourcesHead.hidden = false;
+    var entries = projectSourceEntries();
+    if (!entries.length) {
+      var empty = el('p', 'empty', 'Нет источников, отнесённых к этому проекту.');
+      empty.style.gridColumn = '1 / -1';
+      pSources.appendChild(empty);
+      return;
+    }
+    entries.forEach(function (entry) {
+      pSources.appendChild(buildProjectSourceCard(entry.item, entry.match));
+    });
+  }
+
+  function itemBySourceId(sourceId) {
+    for (var i = 0; i < data.items.length; i++) {
+      if (data.items[i].source_id === sourceId) { return data.items[i]; }
+    }
+    return null;
+  }
+
+  function searchFilters() {
+    return {
+      query: sQuery.value.trim(),
+      limit: 20,
+      collection: sCollection.value || null,
+      kind: sKind.value || null,
+      status: sStatus.value || null,
+      project: sProject.value || null
+    };
+  }
+
+  function recordQueryEvent(result, eventName) {
+    if (!CAN_WRITE) { return; }
+    postJson('/api/query-event', {
+      event: eventName || 'click',
+      query: state.searchQuery,
+      source_id: result.source_id,
+      capture_id: result.capture_id,
+      rank: result.rank
+    }, function () { }, function () { });
+  }
+
+  function openSearchResult(result) {
+    recordQueryEvent(result, 'click');
+    var item = itemBySourceId(result.source_id);
+    if (item) { openDrawer(item.source_id); }
+  }
+
+  function buildSearchResult(result) {
+    var card = el('article', 'sresult');
+    var head = el('div', 'sresult-head');
+    head.appendChild(el('span', 'srank', '#' + result.rank));
+    head.appendChild(el('span', 'stitle', result.title));
+    card.appendChild(head);
+    var meta = el('div', 'smeta');
+    meta.appendChild(el('span', null, kindLabel(result.kind)));
+    meta.appendChild(el('span', null, result.status));
+    meta.appendChild(el('span', null, fmtDate(result.captured_at)));
+    meta.appendChild(el('span', null, 'score ' + result.relevance_score));
+    if (result.collections && result.collections.length) {
+      meta.appendChild(el('span', null, result.collections.join(', ')));
+    }
+    card.appendChild(meta);
+    var sourceItem = itemBySourceId(result.source_id);
+    if (sourceItem && itemMatches(sourceItem).length) {
+      card.appendChild(projectBadges(itemMatches(sourceItem), 3));
+    }
+    if (result.snippet) { card.appendChild(el('p', 'ssnippet', result.snippet)); }
+    var actions = el('div', 'sactions');
+    var open = el('button', 'btn', 'Открыть источник');
+    open.type = 'button';
+    if (!itemBySourceId(result.source_id)) { open.disabled = true; }
+    open.addEventListener('click', function () { openSearchResult(result); });
+    actions.appendChild(open);
+    if (result.canonical_url) {
+      var external = el('a', 'btn', 'Первоисточник');
+      external.href = result.canonical_url;
+      external.target = '_blank';
+      external.rel = 'noopener';
+      external.addEventListener('click', function () { recordQueryEvent(result, 'open'); });
+      actions.appendChild(external);
+    }
+    card.appendChild(actions);
+    if (result.artifacts && result.artifacts.length) {
+      var arts = el('div', 'sarts');
+      result.artifacts.slice(0, 6).forEach(function (artifact) {
+        var link = el('a', null, artifact.role);
+        link.href = artifact.uri;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.title = artifact.artifact_id;
+        link.addEventListener('click', function () { recordQueryEvent(result, 'open'); });
+        arts.appendChild(link);
+      });
+      card.appendChild(arts);
+    }
+    return card;
+  }
+
+  function searchMessage(text, isError) {
+    sResults.textContent = '';
+    var empty = el('div', 'search-empty', text);
+    if (isError) { empty.style.color = 'var(--drop)'; }
+    sResults.appendChild(empty);
+  }
+
+  function renderSearchResults(payload) {
+    state.searchQuery = payload.query;
+    sResults.textContent = '';
+    sCount.textContent = payload.count + ' результатов · ' + payload.duration_ms + ' мс';
+    if (!payload.results.length) {
+      searchMessage('Ничего не найдено в архиве по этому запросу и фильтрам.', false);
+      return;
+    }
+    payload.results.forEach(function (result) {
+      sResults.appendChild(buildSearchResult(result));
+    });
+  }
+
+  function runSearch() {
+    var body = searchFilters();
+    if (!body.query) {
+      sCount.textContent = '';
+      searchMessage('Введите поисковый запрос.', true);
+      return;
+    }
+    sSubmit.disabled = true;
+    sCount.textContent = 'ищем…';
+    postJson('/api/search', body, function (payload) {
+      sSubmit.disabled = false;
+      renderSearchResults(payload);
+    }, function (message) {
+      sSubmit.disabled = false;
+      sCount.textContent = '';
+      searchMessage(message, true);
+    });
+  }
+
+  function askStatusLabel(status) {
+    if (status === 'ok') { return 'agent inference · grounded synthesis'; }
+    if (status === 'degraded') { return 'agent inference · synthesis degraded'; }
+    return 'retrieval only · без LLM-синтеза';
+  }
+
+  function renderAsk(report) {
+    askPanel.hidden = false;
+    askPanel.textContent = '';
+    askPanel.appendChild(el('span', 'ask-status', askStatusLabel(report.status)));
+    var answer = report.answer;
+    if (!answer) {
+      answer = report.citations.length
+        ? 'Синтез не выполнен. Ниже — retrieved evidence; это не автоматический ответ.'
+        : 'Недостаточно evidence: ни один archived source не совпал с запросом.';
+    }
+    askPanel.appendChild(el('p', 'ask-answer', answer));
+    if (report.citations.length) {
+      askPanel.appendChild(el('h3', null, 'Citations'));
+      report.citations.forEach(function (citation) {
+        var box = el('div', 'ask-cite');
+        var head = el('div', 'sresult-head');
+        head.appendChild(el('span', 'srank', '[' + citation.rank + ']'));
+        head.appendChild(el('span', 'stitle', citation.title));
+        box.appendChild(head);
+        if (citation.snippet) { box.appendChild(el('p', null, citation.snippet)); }
+        var actions = el('div', 'sactions');
+        var open = el('button', 'btn', 'Открыть источник');
+        open.type = 'button';
+        var result = {
+          source_id: citation.source_id,
+          capture_id: citation.capture_id,
+          rank: citation.rank
+        };
+        if (!itemBySourceId(citation.source_id)) { open.disabled = true; }
+        open.addEventListener('click', function () { openSearchResult(result); });
+        actions.appendChild(open);
+        if (citation.url) {
+          var external = el('a', 'btn', 'Первоисточник');
+          external.href = citation.url;
+          external.target = '_blank';
+          external.rel = 'noopener';
+          external.addEventListener('click', function () { recordQueryEvent(result, 'open'); });
+          actions.appendChild(external);
+        }
+        box.appendChild(actions);
+        askPanel.appendChild(box);
+      });
+    }
+    if (report.limitations && report.limitations.length) {
+      var limits = el('ul', 'ask-limits');
+      report.limitations.forEach(function (limitation) {
+        limits.appendChild(el('li', null, limitation));
+      });
+      askPanel.appendChild(limits);
+    }
+  }
+
+  function runAsk() {
+    var body = searchFilters();
+    if (!body.query) {
+      askPanel.hidden = false;
+      askPanel.textContent = '';
+      askPanel.appendChild(el('p', 'ask-answer', 'Введите вопрос или поисковый запрос.'));
+      return;
+    }
+    body.excerpt_limit = 3;
+    sAsk.disabled = true;
+    askPanel.hidden = false;
+    askPanel.textContent = '';
+    askPanel.appendChild(el('p', 'ask-answer', 'Собираем evidence…'));
+    postJson('/api/ask', body, function (payload) {
+      sAsk.disabled = false;
+      state.searchQuery = body.query;
+      renderAsk(payload);
+    }, function (message) {
+      sAsk.disabled = false;
+      askPanel.textContent = '';
+      askPanel.appendChild(el('p', 'ask-answer', message));
+    });
   }
 
   function switchView(view) {
-    state.view = view === 'projects' ? 'projects' : 'archive';
-    var archive = state.view === 'archive';
-    viewArchive.hidden = !archive;
-    viewProjects.hidden = archive;
+    state.view = view === 'projects' || view === 'search' ? view : 'archive';
+    viewArchive.hidden = state.view !== 'archive';
+    viewSearch.hidden = state.view !== 'search';
+    viewProjects.hidden = state.view !== 'projects';
     var buttons = viewSwitch.querySelectorAll('button');
     for (var i = 0; i < buttons.length; i++) {
       var pressed = buttons[i].getAttribute('data-view') === state.view;
       buttons[i].setAttribute('aria-pressed', pressed ? 'true' : 'false');
     }
     try { localStorage.setItem(VIEW_KEY, state.view); } catch (e) { }
-    if (archive) { render(false); } else { renderProjects(); }
+    if (state.view === 'archive') { render(false); }
+    if (state.view === 'projects') { renderProjects(); }
   }
 
-  function matches(item, term, collection, kind, status, noteStatus, described) {
+  function matches(item, term, collection, kind, status, noteStatus, described, project) {
     if (collection && item.collections.indexOf(collection) === -1) { return false; }
     if (kind && item.kind !== kind) { return false; }
     if (status && item.status !== status) { return false; }
     if (described === 'described' && !item.described) { return false; }
     if (described === 'undescribed' && item.described) { return false; }
+    if (project) {
+      var hits = itemMatches(item).filter(function (m) { return m.project_id === project; });
+      if (!hits.length) { return false; }
+    }
     var ann = annotation(item);
     if (noteStatus && ann.status !== noteStatus) { return false; }
     if (!term) { return true; }
@@ -1573,7 +2063,7 @@ main.wrap[hidden] { display: none; }
     var term = q.value.trim().toLowerCase();
     return data.items.filter(function (it) {
       return matches(it, term, fCollection.value, fKind.value, fStatus.value,
-        fNoteStatus.value, fDescribed.value);
+        fNoteStatus.value, fDescribed.value, fProject.value);
     });
   }
 
@@ -1702,7 +2192,7 @@ main.wrap[hidden] { display: none; }
     for (var i = 0; i < state.list.length; i++) {
       if (state.list[i].source_id === state.openId) { return state.list[i]; }
     }
-    return null;
+    return itemBySourceId(state.openId);
   }
 
   function openDrawer(sourceId) {
@@ -1973,6 +2463,7 @@ main.wrap[hidden] { display: none; }
 
     body.appendChild(buildTriageSection(item));
     body.appendChild(buildNoteSection(item, ann));
+    body.appendChild(buildOutcomeSection(item));
 
     if (item.description) {
       var desc = el('section', 'dsec block');
@@ -2235,6 +2726,91 @@ main.wrap[hidden] { display: none; }
     });
   }
 
+  function buildOutcomeSection(item) {
+    var section = el('section', 'dsec block');
+    section.appendChild(el('h3', null, 'Итог'));
+    var rating = 0;
+    var stars = [];
+    var rateRow = el('div', 'orow');
+    rateRow.appendChild(el('span', 'orating-note', 'оценка:'));
+    for (var value = 1; value <= 5; value++) {
+      var star = el('button', 'ostar', '★');
+      star.type = 'button';
+      star.setAttribute('data-value', String(value));
+      star.setAttribute('aria-pressed', 'false');
+      star.title = value + ' из 5';
+      star.disabled = !CAN_WRITE;
+      stars.push(star);
+      rateRow.appendChild(star);
+    }
+    var note = el('span', 'save-note');
+    note.style.marginLeft = '8px';
+    rateRow.appendChild(note);
+    section.appendChild(rateRow);
+
+    function syncStars() {
+      stars.forEach(function (s, index) {
+        var on = index < rating;
+        s.className = 'ostar' + (on ? ' on' : '');
+        s.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    stars.forEach(function (s, index) {
+      s.addEventListener('click', function () {
+        rating = index + 1 === rating ? 0 : index + 1;
+        syncStars();
+      });
+    });
+
+    var input = el('input', 'oinput');
+    input.type = 'text';
+    input.placeholder = 'заметка к итогу (необязательно)';
+    input.disabled = !CAN_WRITE;
+    section.appendChild(input);
+
+    var row = el('div', 'triage-buttons');
+    row.style.marginTop = '8px';
+    var buttons = [];
+    OUTCOME_KINDS.forEach(function (choice) {
+      var button = el('button', 'tbtn', choice.label);
+      button.type = 'button';
+      button.setAttribute('data-kind', choice.kind);
+      button.setAttribute('aria-pressed', 'false');
+      button.disabled = !CAN_WRITE;
+      button.addEventListener('click', function () {
+        if (!CAN_WRITE) { return; }
+        buttons.forEach(function (b) { b.disabled = true; });
+        note.className = 'save-note';
+        note.textContent = 'сохраняю…';
+        var body = { source_id: item.source_id, kind: choice.kind };
+        if (rating) { body.rating = rating; }
+        var text = input.value.trim();
+        if (text) { body.text = text; }
+        postOutcome(body, function (response) {
+          buttons.forEach(function (b) { b.disabled = false; });
+          button.setAttribute('aria-pressed', 'true');
+          var label = OUTCOME_KIND_LABELS[choice.kind] || choice.kind;
+          var extra = rating ? ' · ' + rating + '/5' : '';
+          note.className = 'save-note';
+          note.textContent = response && response.created === false
+            ? 'уже записано ранее — не изменено'
+            : 'записано: ' + label + extra;
+        }, function (message) {
+          buttons.forEach(function (b) { b.disabled = false; });
+          note.className = 'save-note err';
+          note.textContent = message;
+        });
+      });
+      buttons.push(button);
+      row.appendChild(button);
+    });
+    section.appendChild(row);
+    if (!CAN_WRITE) {
+      section.appendChild(el('p', 'hint', 'запись доступна через sourcefolio serve'));
+    }
+    return section;
+  }
+
   function buildTriageSection(item) {
     var ann = annotation(item);
     var section = el('section', 'dsec block');
@@ -2397,6 +2973,10 @@ main.wrap[hidden] { display: none; }
     postJson('/api/candidate', body, onOk, onError);
   }
 
+  function postOutcome(body, onOk, onError) {
+    postJson('/api/outcome', body, onOk, onError);
+  }
+
   var annotated = 0;
   data.items.forEach(function (it) {
     var a = annotation(it);
@@ -2468,15 +3048,41 @@ main.wrap[hidden] { display: none; }
       pProject.appendChild(option);
       if (!fallback && project.candidates.length) { fallback = project.project_id; }
     });
+    if (!list.length) {
+      classifProjects().forEach(function (project) {
+        var option = document.createElement('option');
+        option.value = project.project_id;
+        option.textContent = project.name;
+        pProject.appendChild(option);
+      });
+    }
     if (!fallback && list.length) { fallback = list[0].project_id; }
+    if (!fallback && pProject.options.length) { fallback = pProject.options[0].value; }
     restoreSelect(pProject, PROJECT_KEY, fallback);
     state.projectId = pProject.value || fallback || null;
+  }
+
+  function buildClassificationFilters() {
+    var list = classifProjects();
+    if (!list.length) { return; }
+    list.forEach(function (project) {
+      var fo = document.createElement('option');
+      fo.value = project.project_id;
+      fo.textContent = project.name;
+      fProject.appendChild(fo);
+      var so = document.createElement('option');
+      so.value = project.project_id;
+      so.textContent = project.name;
+      sProject.appendChild(so);
+    });
+    fProjectWrap.hidden = false;
+    sProjectWrap.hidden = false;
   }
 
   function storedView() {
     var stored = null;
     try { stored = localStorage.getItem(VIEW_KEY); } catch (e) { stored = null; }
-    return stored === 'projects' ? 'projects' : 'archive';
+    return stored === 'projects' || stored === 'search' ? stored : 'archive';
   }
 
   data.collections.forEach(function (c) {
@@ -2484,6 +3090,10 @@ main.wrap[hidden] { display: none; }
     o.value = c.name;
     o.textContent = c.name + ' (' + c.count + ')';
     fCollection.appendChild(o);
+    var so = document.createElement('option');
+    so.value = c.name;
+    so.textContent = c.name;
+    sCollection.appendChild(so);
   });
   var kinds = {};
   data.items.forEach(function (it) { kinds[it.kind] = true; });
@@ -2492,6 +3102,10 @@ main.wrap[hidden] { display: none; }
     o.value = k;
     o.textContent = kindLabel(k);
     fKind.appendChild(o);
+    var so = document.createElement('option');
+    so.value = k;
+    so.textContent = kindLabel(k);
+    sKind.appendChild(so);
   });
 
   restoreSelect(fSort, SORT_KEY, 'post-desc');
@@ -2500,6 +3114,7 @@ main.wrap[hidden] { display: none; }
   buildChips();
   buildTriage();
   buildProjectOptions();
+  buildClassificationFilters();
 
   viewSwitch.addEventListener('click', function (e) {
     var button = e.target.closest('button[data-view]');
@@ -2516,6 +3131,14 @@ main.wrap[hidden] { display: none; }
   });
 
   q.addEventListener('input', function () { render(true); });
+  sSubmit.addEventListener('click', runSearch);
+  sAsk.addEventListener('click', runAsk);
+  sQuery.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runSearch();
+    }
+  });
   fCollection.addEventListener('change', function () {
     chipEls.forEach(function (c) {
       c.node.setAttribute('aria-pressed', c.name === fCollection.value ? 'true' : 'false');
@@ -2524,6 +3147,7 @@ main.wrap[hidden] { display: none; }
   });
   fKind.addEventListener('change', function () { render(true); });
   fStatus.addEventListener('change', function () { render(true); });
+  fProject.addEventListener('change', function () { render(true); });
   fNoteStatus.addEventListener('change', function () { syncTriage(); render(true); });
   fDescribed.addEventListener('change', function () { render(true); });
   fSort.addEventListener('change', function () {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -18,7 +20,7 @@ from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayl
 from sourcefolio.application.item_note import ItemNote, ItemNoteStore
 from sourcefolio.application.registry_build import RegistryBuilder, RegistryBuildQuery
 from sourcefolio.application.registry_queue import RegistryQueueBuilder
-from sourcefolio.application.ui_view import UiViewProjection
+from sourcefolio.application.ui_view import ClassificationReaderLike, UiViewProjection
 from sourcefolio.domain.common import ActorKind, Provenance, content_id
 from sourcefolio.domain.registry import (
     AnchorField,
@@ -102,6 +104,8 @@ def build_projection(
     notes: FileSystemHumanNoteStore | None = None,
     registry: RegistryQueueBuilder | None = None,
     item_notes: ItemNoteStore | None = None,
+    classification: ClassificationReaderLike | None = None,
+    projects: dict[str, str] | None = None,
 ) -> UiViewProjection:
     return UiViewProjection(
         packets=FileSystemSourcePacketRepository(archive),
@@ -111,6 +115,8 @@ def build_projection(
         item_notes=item_notes,
         limit=limit,
         registry=registry,
+        classification=classification,
+        projects=projects,
     )
 
 
@@ -247,7 +253,7 @@ def test_ui_view_writes_single_self_contained_page(tmp_path: Path) -> None:
     payload = extract_payload(html)
     assert payload["schema_version"] == "sourcefolio-ui/v1"
     assert payload["generator"] == "sourcefolio"
-    assert payload["generator_version"] == "5"
+    assert payload["generator_version"] == "6"
     assert payload["counts"] == {"sources": 2, "complete": 1, "partial": 1}
     assert payload["collections"] == [{"name": "Нейронки", "count": 2}]
 
@@ -570,6 +576,31 @@ def test_ui_view_has_view_switch_and_projects_container(tmp_path: Path) -> None:
     assert html.index('id="view-archive"') < html.index('id="view-projects"')
 
 
+def test_ui_view_has_search_workbench(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert 'id="view-search"' in html
+    assert 'data-view="search"' in html
+    assert ">Поиск</button>" in html
+    assert 'id="s-query"' in html
+    assert 'id="s-collection"' in html
+    assert 'id="s-kind"' in html
+    assert 'id="s-status"' in html
+    assert 'id="s-ask"' in html
+    assert 'id="ask-panel"' in html
+    assert 'id="s-results"' in html
+    assert "/api/search" in html
+    assert "/api/ask" in html
+    assert "/api/query-event" in html
+    assert "retrieval only · без LLM-синтеза" in html
+    assert "agent inference · grounded synthesis" in html
+    assert "Ничего не найдено в архиве" in html
+
+
 def test_ui_view_has_decision_fields(tmp_path: Path) -> None:
     archive = tmp_path / "archive"
     add_packet(archive, "1", "Ролик")
@@ -645,3 +676,157 @@ def test_ui_view_marks_undescribed_items(tmp_path: Path) -> None:
     assert item["described"] is False
     assert item["summary"] is None
     assert item["topics"] == []
+
+
+def test_ui_view_css_uses_only_theme_tokens(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    style = html[html.index("<style>") + 7 : html.index("</style>")]
+    root_end = style.index("}") + 1
+    body = style[root_end:]
+
+    literals = re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", body)
+    assert literals == []
+    assert "__UI_THEME__" not in html
+    assert ":root {" in style
+
+
+@dataclass(frozen=True)
+class _FakeMatch:
+    project_id: str
+    fit: str
+    feature: str
+    why: str
+    signal: str
+
+
+@dataclass(frozen=True)
+class _FakeClassification:
+    source_id: str
+    matches: tuple[_FakeMatch, ...]
+
+
+class _FakeClassificationReader:
+    def __init__(self, mapping: dict[str, tuple[_FakeMatch, ...]]) -> None:
+        self._mapping = mapping
+
+    def for_source(self, source_id: str) -> _FakeClassification:
+        return _FakeClassification(source_id, self._mapping.get(source_id, ()))
+
+    def source_ids_for_project(self, project_id: str, *, min_fit: str = "low") -> frozenset[str]:
+        return frozenset(
+            source_id
+            for source_id, matches in self._mapping.items()
+            if any(match.project_id == project_id for match in matches)
+        )
+
+
+def classified_projection(archive: Path, tmp_path: Path, source_id: str) -> UiViewProjection:
+    reader = _FakeClassificationReader(
+        {
+            source_id: (
+                _FakeMatch(
+                    project_id="alpha",
+                    fit="high",
+                    feature="evidence-pack",
+                    why="источник про сборку пакетов",
+                    signal="llm+collection",
+                ),
+                _FakeMatch(
+                    project_id="beta",
+                    fit="low",
+                    feature="search",
+                    why="слабое совпадение",
+                    signal="collection",
+                ),
+            )
+        }
+    )
+    return build_projection(
+        archive,
+        tmp_path,
+        classification=reader,
+        projects={"alpha": "Alpha Project", "beta": "Beta Project"},
+    )
+
+
+def test_ui_view_embeds_project_classification(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_id = add_packet(archive, "1", "Ролик")
+
+    classified_projection(archive, tmp_path, source_id).rebuild()
+    payload = extract_payload(read_page(tmp_path))
+
+    projects = payload["projects"]
+    assert projects == [
+        {"project_id": "alpha", "name": "Alpha Project"},
+        {"project_id": "beta", "name": "Beta Project"},
+    ]
+    item = payload["items"][0]
+    matches = item["projects"]
+    assert isinstance(matches, list) and len(matches) == 2
+    first = matches[0]
+    assert first == {
+        "project_id": "alpha",
+        "name": "Alpha Project",
+        "fit": "high",
+        "feature": "evidence-pack",
+        "why": "источник про сборку пакетов",
+        "signal": "llm+collection",
+    }
+    assert matches[1]["fit"] == "low"
+    assert matches[1]["signal"] == "collection"
+
+
+def test_ui_view_omits_projects_without_classification(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    payload = extract_payload(read_page(tmp_path))
+
+    assert "projects" not in payload
+    assert "projects" not in payload["items"][0]
+
+
+def test_ui_view_has_project_filter_controls(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_id = add_packet(archive, "1", "Ролик")
+
+    classified_projection(archive, tmp_path, source_id).rebuild()
+    html = read_page(tmp_path)
+
+    assert 'id="f-project"' in html
+    assert 'id="s-project"' in html
+    assert 'id="f-project-wrap"' in html
+    assert 'id="s-project-wrap"' in html
+    assert 'id="p-sources"' in html
+    assert 'id="p-sources-head"' in html
+    assert ".pbadges" in html
+    assert "projectBadges" in html
+    assert "buildClassificationFilters" in html
+    assert "renderProjectSources" in html
+    assert "buildProjectSourceCard" in html
+    assert ".pfit.low" in html
+
+
+def test_ui_view_has_outcome_panel(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert "/api/outcome" in html
+    assert "postOutcome" in html
+    assert "buildOutcomeSection" in html
+    assert "Посмотрел" in html
+    assert "Бросил" in html
+    assert ".ostar" in html
+    assert "data-kind" in html
+    assert "watched" in html
+    assert "abandoned" in html
+    assert "уже записано ранее" in html

@@ -71,6 +71,7 @@ from sourcefolio.application.capture_report import (
     render_capture_report_markdown,
 )
 from sourcefolio.application.capture_types import BatchItemStatus, RetryPolicy
+from sourcefolio.application.classification import ClassificationReader
 from sourcefolio.application.collection_index import CollectionIndexProjection
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
 from sourcefolio.application.context_brief import (
@@ -89,6 +90,12 @@ from sourcefolio.application.decisions import (
     DecisionIndexProjection,
     DecisionScaffolder,
     DecisionSearch,
+)
+from sourcefolio.application.dedup import (
+    DedupDetector,
+    MergeDraft,
+    MergeLog,
+    MergeRecorder,
 )
 from sourcefolio.application.doctor import (
     Doctor,
@@ -111,6 +118,7 @@ from sourcefolio.application.item_note import ItemNoteQuery, ItemNoteRunner
 from sourcefolio.application.knowledge_graph import KnowledgeGraphProjection
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.llm_catalog import LlmCatalogQuery, LlmCatalogRunner
+from sourcefolio.application.llm_ports import ChatClient
 from sourcefolio.application.note import NoteSetter, NoteWriter
 from sourcefolio.application.obsidian_views import ObsidianOverviewProjection
 from sourcefolio.application.ocr_backlog import OcrBacklogQuery, OcrBacklogRunner
@@ -123,14 +131,23 @@ from sourcefolio.application.ocr_evaluation import (
     OcrEvaluationSet,
     OcrEvaluator,
 )
+from sourcefolio.application.outcomes import (
+    OutcomeDraft,
+    OutcomeKind,
+    OutcomeLog,
+    OutcomeScaffolder,
+)
 from sourcefolio.application.profile_draft import ProfileDrafter, ProfileDraftResult
 from sourcefolio.application.project_fit import (
     Project,
     ProjectFitQuery,
     ProjectFitRunner,
+    parse_index,
     parse_projects,
 )
 from sourcefolio.application.project_profiles import ProjectProfileScaffolder
+from sourcefolio.application.query_log import QueryLog
+from sourcefolio.application.quickstart import DEFAULT_DEMO_DIR, run_quickstart
 from sourcefolio.application.registry_build import RegistryBuilder, RegistryBuildQuery
 from sourcefolio.application.registry_extract import (
     RegistryExtractor,
@@ -141,6 +158,7 @@ from sourcefolio.application.registry_queue import RegistryQueueBuilder
 from sourcefolio.application.registry_views import RegistryViewProjection
 from sourcefolio.application.repo_catalog import RepoCatalogQuery, RepoCatalogRunner
 from sourcefolio.application.repo_nodes import RepoNodeProjection
+from sourcefolio.application.schedule import install_schedule, uninstall_schedule
 from sourcefolio.application.search import SearchIndexBuilder
 from sourcefolio.application.search_evaluation import SearchEvaluationSet, SearchEvaluator
 from sourcefolio.application.slides_fetch import FetchSlidesQuery, FetchSlidesRunner
@@ -255,6 +273,32 @@ def resolve_llm_config(
     return LlmConfig(base_url=resolved_base_url, api_key=resolved_api_key, model=resolved_model)
 
 
+def _optional_chat_client(
+    *,
+    disabled: bool,
+    base_url: str | None,
+    api_key: str | None,
+    model: str | None,
+) -> tuple[ChatClient | None, str, str | None]:
+    if disabled:
+        return None, DEFAULT_LLM_MODEL, None
+    try:
+        config = resolve_llm_config(base_url=base_url, api_key=api_key, model=model)
+    except ValueError as exc:
+        return None, DEFAULT_LLM_MODEL, str(exc)
+    return (
+        OpenAIChatClient(
+            OpenAIChatConfig(
+                base_url=config.base_url,
+                api_key=config.api_key,
+                model=config.model,
+            )
+        ),
+        config.model,
+        None,
+    )
+
+
 def _load_projects(path: Path) -> tuple[Project, ...]:
     if not path.is_file():
         raise ValueError(f"projects file not found: {path}")
@@ -265,6 +309,26 @@ def _load_projects(path: Path) -> tuple[Project, ...]:
     if not isinstance(data, dict):
         raise ValueError("projects file must contain a JSON object")
     return parse_projects(data)
+
+
+def _build_classification_reader(
+    *,
+    projects_path: Path,
+    derived_root: Path,
+    packets_repository: FileSystemSourcePacketRepository,
+) -> ClassificationReader:
+    projects = _load_projects(projects_path) if projects_path.is_file() else ()
+    entries = parse_index(FileSystemProjectFitIndex(derived_root).load())
+    latest = latest_capture_per_source(packets_repository.iter_packets())
+    source_collections = {
+        source_id: tuple(membership.name for membership in packet.collections)
+        for source_id, packet in latest.items()
+    }
+    return ClassificationReader(
+        entries,
+        projects,
+        source_collections=source_collections,
+    )
 
 
 def _with_profiles(projects: tuple[Project, ...], profiles_root: Path) -> tuple[Project, ...]:
@@ -1216,8 +1280,10 @@ def _ui_data_stamp(vault_root: Path, derived_root: Path) -> Callable[[], object]
         return (
             _newest_mtime(vault_root / "ideas", "*.md"),
             _newest_mtime(vault_root / "candidates", "*.md"),
+            _newest_mtime(vault_root / "outcomes", "*.md"),
             _newest_mtime(derived_root / "item-notes", "*/*.json"),
             _newest_mtime(derived_root / "registry", "latest.json"),
+            _newest_mtime(derived_root / "project-fit", "index.json"),
         )
 
     return stamp
@@ -1234,28 +1300,78 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         vault_root=vault_root,
         archive_root=archive_root,
     )
+    artifacts = FileSystemArtifactStore(archive_root)
+    extractions = FileSystemExtractionRepository(derived_root)
+    serve_projects_path = Path(getattr(args, "projects", "data/projects.json"))
+    serve_projects = _load_projects(serve_projects_path) if serve_projects_path.is_file() else ()
+    classification = ClassificationReader(
+        parse_index(FileSystemProjectFitIndex(derived_root).load()),
+        serve_projects,
+        source_collections={
+            source_id: tuple(membership.name for membership in packet.collections)
+            for source_id, packet in latest_capture_per_source(
+                packets_repository.iter_packets()
+            ).items()
+        },
+    )
+    project_names = {project.id: project.name for project in serve_projects}
     projection = UiViewProjection(
         packets=packets_repository,
-        artifacts=FileSystemArtifactStore(archive_root),
+        artifacts=artifacts,
         store=FileSystemProjectionStore(vault_root / "_generated" / "sourcefolio"),
-        extractions=FileSystemExtractionRepository(derived_root),
+        extractions=extractions,
         notes=FileSystemHumanNoteStore(vault_root / "ideas"),
         item_notes=FileSystemItemNoteStore(derived_root),
         visual_notes=FileSystemVisualNoteStore(derived_root),
         uri_prefix="/artifacts/",
         registry=builder,
+        classification=classification,
+        projects=project_names,
+    )
+    max_text_bytes = int(getattr(args, "max_text_kb", 1024)) * 1024
+    search_builder = SearchIndexBuilder(
+        packets=packets_repository,
+        artifacts=artifacts,
+        extractions=extractions,
+        max_text_artifact_bytes=max_text_bytes,
+    )
+    client, model, _llm_error = _optional_chat_client(
+        disabled=bool(getattr(args, "no_llm", False)),
+        base_url=getattr(args, "base_url", None),
+        api_key=getattr(args, "api_key", None),
+        model=getattr(args, "model", None),
+    )
+    ask_runner = AskRunner(
+        pack_builder=EvidencePackBuilder(
+            packets=packets_repository,
+            artifacts=artifacts,
+            artifact_locator=artifacts,
+            extractions=extractions,
+            max_text_artifact_bytes=max_text_bytes,
+        ),
+        client=client,
+        cache=FileSystemLlmCache(derived_root, namespace=AskRunner.CACHE_NAMESPACE),
+        model=model,
     )
     return UiHttpServer(
         projection=projection,
-        artifacts=FileSystemArtifactStore(archive_root),
+        artifacts=artifacts,
         notes=NoteWriter(notes=FileSystemHumanNoteStore(vault_root / "ideas")),
         packets=latest_capture_per_source(packets_repository.iter_packets()),
         packets_repository=packets_repository,
+        search_builder=search_builder,
+        ask_runner=ask_runner,
+        query_log=QueryLog(
+            Path(getattr(args, "query_log", "data/control/query-log.jsonl")).resolve()
+        ),
         registry=builder,
         decision_writer=CandidateDecisionWriter(
             notes=FileSystemHumanNoteStore(vault_root / "candidates"),
             clock=lambda: datetime.now(UTC),
         ),
+        classification=classification,
+        projects=project_names,
+        outcome_store=FileSystemHumanNoteStore(vault_root / "outcomes"),
         host=args.host,
         port=args.port,
         stamp=_ui_data_stamp(vault_root, derived_root),
@@ -1392,6 +1508,145 @@ def _decision_search(args: argparse.Namespace) -> int:
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
+
+
+def _outcome_new(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault).resolve()
+    try:
+        draft = OutcomeDraft(
+            title=args.title,
+            kind=OutcomeKind(args.kind),
+            date=args.date or datetime.now(UTC).date().isoformat(),
+            source_id=args.source_id,
+            decision=args.decision,
+            rating=args.rating,
+            text=args.text or "",
+            tags=tuple(args.tag or ()),
+        )
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 2
+    created = OutcomeScaffolder(
+        FileSystemHumanNoteStore(vault_root / "outcomes"),
+    ).scaffold(draft)
+    output = {
+        "created": created,
+        "path": OutcomeScaffolder.path_for(draft),
+        "outcomes_root": str(vault_root / "outcomes"),
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _outcome_list(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault).resolve()
+    log = OutcomeLog(
+        FileSystemHumanNoteStore(vault_root / "outcomes"),
+        note_prefix="",
+    )
+    if args.source_id:
+        records = log.for_source(args.source_id)
+    elif args.decision:
+        records = log.for_decision(args.decision)
+    else:
+        records = log.records()
+    limited = records[: args.limit]
+    output = {
+        "count": len(limited),
+        "outcomes": [asdict(record) for record in limited],
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _dedup_candidates(args: argparse.Namespace) -> int:
+    archive_root = Path(args.archive_dir).resolve()
+    report = DedupDetector(
+        FileSystemSourcePacketRepository(archive_root),
+        similarity_threshold=args.threshold,
+    ).detect()
+    print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _merge_record(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault).resolve()
+    try:
+        draft = MergeDraft(
+            canonical=args.canonical,
+            merged=tuple(args.merged),
+            reason=args.reason,
+            date=args.date or datetime.now(UTC).date().isoformat(),
+        )
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        return 2
+    created = MergeRecorder(
+        FileSystemHumanNoteStore(vault_root / "merges"),
+    ).record(draft)
+    output = {
+        "created": created,
+        "path": MergeRecorder.path_for(draft),
+        "merges_root": str(vault_root / "merges"),
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _merge_list(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault).resolve()
+    log = MergeLog(
+        FileSystemHumanNoteStore(vault_root / "merges"),
+        note_prefix="",
+    )
+    records = log.records()[: args.limit]
+    output = {
+        "count": len(records),
+        "merges": [asdict(record) for record in records],
+        "canonical_map": log.canonical_map(),
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _quickstart(args: argparse.Namespace) -> int:
+    demo_dir = Path(args.demo_dir).resolve()
+    archive_dir = demo_dir / "archive"
+    artifacts = FileSystemArtifactStore(archive_dir)
+    result = run_quickstart(
+        demo_dir=demo_dir,
+        artifacts=artifacts,
+        artifacts_locator=artifacts,
+        packets=FileSystemSourcePacketRepository(archive_dir),
+        store=FileSystemProjectionStore(demo_dir / "vault" / "_generated" / "sourcefolio"),
+        manifest_path=Path(args.manifest).resolve() if args.manifest else None,
+    )
+    print(result.model_dump_json(indent=2))
+    return 0
+
+
+def _install_schedule(args: argparse.Namespace) -> int:
+    result = install_schedule(
+        interval_minutes=args.interval,
+        task_name=args.task_name,
+        dry_run=args.dry_run,
+        extra_args=tuple(args.refresh_arg or ()),
+    )
+    print(result.model_dump_json(indent=2))
+    if result.ok:
+        return 0
+    return 1
+
+
+def _uninstall_schedule(args: argparse.Namespace) -> int:
+    result = uninstall_schedule(
+        task_name=args.task_name,
+        dry_run=args.dry_run,
+    )
+    print(result.model_dump_json(indent=2))
+    if result.ok:
+        return 0
+    return 1
 
 
 def _context(args: argparse.Namespace) -> int:
@@ -2139,24 +2394,12 @@ def _ask(args: argparse.Namespace) -> int:
         project_context = f"{match.name} ({match.id}): {match.description}"
         if match.profile.strip():
             project_context += f"\n{match.profile.strip()}"
-    client = None
-    llm_error: str | None = None
-    model = DEFAULT_LLM_MODEL
-    if not args.no_llm:
-        try:
-            config = resolve_llm_config(
-                base_url=args.base_url, api_key=args.api_key, model=args.model
-            )
-            model = config.model
-            client = OpenAIChatClient(
-                OpenAIChatConfig(
-                    base_url=config.base_url,
-                    api_key=config.api_key,
-                    model=config.model,
-                )
-            )
-        except ValueError as exc:
-            llm_error = str(exc)
+    client, model, llm_error = _optional_chat_client(
+        disabled=args.no_llm,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
     registry_builder = _registry_queue_builder(
         projects_path=Path(args.projects),
         derived_root=derived_root,
@@ -2251,12 +2494,22 @@ def _search(args: argparse.Namespace) -> int:
         extractions=FileSystemExtractionRepository(Path(args.derived_dir).resolve()),
         max_text_artifact_bytes=args.max_text_kb * 1024,
     ).build()
+    project_filter = None
+    if args.project:
+        reader = _build_classification_reader(
+            projects_path=Path(args.projects),
+            derived_root=Path(args.derived_dir).resolve(),
+            packets_repository=FileSystemSourcePacketRepository(archive_root),
+        )
+        allowed = reader.source_ids_for_project(args.project, min_fit=args.min_fit)
+        project_filter = allowed.__contains__
     results = index.search(
         args.query,
         limit=args.limit,
         collection=args.collection,
         kind=SourceKind(args.kind) if args.kind else None,
         status=CaptureStatus(args.status) if args.status else None,
+        project_filter=project_filter,
     )
     output = {
         "query": args.query,
@@ -2278,6 +2531,25 @@ def _search(args: argparse.Namespace) -> int:
             for result in results
         ],
     }
+    if args.project:
+        output["project"] = args.project
+        output["project_sources"] = len(allowed)
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _classify_coverage(args: argparse.Namespace) -> int:
+    archive_root = Path(args.archive_dir).resolve()
+    packets_repository = FileSystemSourcePacketRepository(archive_root)
+    reader = _build_classification_reader(
+        projects_path=Path(args.projects),
+        derived_root=Path(args.derived_dir).resolve(),
+        packets_repository=packets_repository,
+    )
+    latest = latest_capture_per_source(packets_repository.iter_packets())
+    coverage = reader.coverage(sorted(latest))
+    output = asdict(coverage)
+    output["projects_file"] = str(Path(args.projects))
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
@@ -2859,6 +3131,13 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--vault", default="data/vault")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--query-log", default="data/control/query-log.jsonl")
+    serve.add_argument("--projects", default="data/projects.json")
+    serve.add_argument("--max-text-kb", type=int, default=1024)
+    serve.add_argument("--no-llm", action="store_true", help="retrieval only; never calls a model")
+    serve.add_argument("--base-url")
+    serve.add_argument("--api-key")
+    serve.add_argument("--model")
     serve.add_argument(
         "--open",
         action="store_true",
@@ -2943,6 +3222,110 @@ def _build_parser() -> argparse.ArgumentParser:
     decision_search.add_argument("--vault", default="data/vault")
     decision_search.add_argument("--limit", type=int, default=20)
     decision_search.set_defaults(handler=_decision_search)
+
+    outcome_new = subcommands.add_parser(
+        "outcome-new",
+        help="record a human outcome note under <vault>/outcomes without overwriting",
+    )
+    outcome_new.add_argument("--vault", default="data/vault")
+    outcome_new.add_argument("--title", required=True)
+    outcome_new.add_argument(
+        "--kind",
+        required=True,
+        choices=[str(kind) for kind in OutcomeKind],
+    )
+    outcome_new.add_argument("--source-id", help="source this outcome refers to")
+    outcome_new.add_argument(
+        "--decision", help="decision note path or wikilink this outcome closes"
+    )
+    outcome_new.add_argument("--rating", type=int, help="personal rating 1-5")
+    outcome_new.add_argument("--text", default="", help="free-form outcome notes")
+    outcome_new.add_argument("--tag", action="append")
+    outcome_new.add_argument("--date", help="ISO date; defaults to today in UTC")
+    outcome_new.set_defaults(handler=_outcome_new)
+
+    outcome_list = subcommands.add_parser(
+        "outcome-list",
+        help="list human outcome notes, optionally filtered by source or decision",
+    )
+    outcome_list.add_argument("--vault", default="data/vault")
+    outcome_list.add_argument("--source-id", help="only outcomes for this source")
+    outcome_list.add_argument("--decision", help="only outcomes for this decision note")
+    outcome_list.add_argument("--limit", type=int, default=50)
+    outcome_list.set_defaults(handler=_outcome_list)
+
+    dedup = subcommands.add_parser(
+        "dedup-candidates",
+        help="detect duplicate candidate groups across latest captures; read-only, no merge",
+    )
+    dedup.add_argument("--archive-dir", default="data/archive")
+    dedup.add_argument("--threshold", type=float, default=0.85)
+    dedup.set_defaults(handler=_dedup_candidates)
+
+    merge_record = subcommands.add_parser(
+        "merge-record",
+        help="record a human merge decision under <vault>/merges without overwriting",
+    )
+    merge_record.add_argument("--vault", default="data/vault")
+    merge_record.add_argument("--canonical", required=True, help="canonical source id")
+    merge_record.add_argument(
+        "--merged",
+        required=True,
+        action="append",
+        help="source id merged into the canonical one; repeatable",
+    )
+    merge_record.add_argument("--reason", required=True)
+    merge_record.add_argument("--date", help="ISO date; defaults to today in UTC")
+    merge_record.set_defaults(handler=_merge_record)
+
+    merge_list = subcommands.add_parser(
+        "merge-list",
+        help="list human merge decisions and the canonical source map",
+    )
+    merge_list.add_argument("--vault", default="data/vault")
+    merge_list.add_argument("--limit", type=int, default=50)
+    merge_list.set_defaults(handler=_merge_list)
+
+    quickstart = subcommands.add_parser(
+        "quickstart",
+        help="build a synthetic demo archive and vault projection in one step",
+    )
+    quickstart.add_argument("--demo-dir", default=str(DEFAULT_DEMO_DIR))
+    quickstart.add_argument(
+        "--manifest",
+        help="capture manifest path; defaults to examples/manual-capture/manifest.json",
+    )
+    quickstart.set_defaults(handler=_quickstart)
+
+    install = subcommands.add_parser(
+        "install-schedule",
+        help="install a Windows Task Scheduler entry running refresh on an interval",
+    )
+    install.add_argument("--interval", type=int, default=60, help="interval in minutes")
+    install.add_argument("--task-name", default="SourcefolioRefresh")
+    install.add_argument(
+        "--refresh-arg",
+        action="append",
+        help="extra argument passed to the refresh command; repeatable",
+    )
+    install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the scheduler command without executing it",
+    )
+    install.set_defaults(handler=_install_schedule)
+
+    uninstall = subcommands.add_parser(
+        "uninstall-schedule",
+        help="remove the refresh Windows Task Scheduler entry",
+    )
+    uninstall.add_argument("--task-name", default="SourcefolioRefresh")
+    uninstall.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the scheduler command without executing it",
+    )
+    uninstall.set_defaults(handler=_uninstall_schedule)
 
     context = subcommands.add_parser(
         "context",
@@ -3248,7 +3631,26 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("--kind", choices=tuple(item.value for item in SourceKind))
     search.add_argument("--status", choices=tuple(item.value for item in CaptureStatus))
     search.add_argument("--max-text-kb", type=int, default=1024)
+    search.add_argument(
+        "--project", help="filter results to sources classified for this project id"
+    )
+    search.add_argument(
+        "--min-fit",
+        choices=("high", "medium", "low"),
+        default="low",
+        help="minimum project fit when --project is used",
+    )
+    search.add_argument("--projects", default="data/projects.json")
     search.set_defaults(handler=_search)
+
+    classify = subcommands.add_parser(
+        "classify-coverage",
+        help="report project classification coverage across latest captures; read-only",
+    )
+    classify.add_argument("--archive-dir", default="data/archive")
+    classify.add_argument("--derived-dir", default="data/derived")
+    classify.add_argument("--projects", default="data/projects.json")
+    classify.set_defaults(handler=_classify_coverage)
 
     evaluate = subcommands.add_parser(
         "search-evaluate",

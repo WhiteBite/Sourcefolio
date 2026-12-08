@@ -4,6 +4,42 @@
 
 > Реализованы evidence-ядро, resumable ingestion, `yt-dlp` video path, отдельный `gallery-dl` slideshow resolver, archive audit, operational capture report, bounded OCR backlog + saved reports, OCR quality evaluation, generated Obsidian cards/overview, lexical search + evaluation, retrieval-only evidence packs + integrity verification и versioned OCR records. Добавлены TikTok-collections pipeline (userscript → `import-collections` → collection indexes, triage dashboards и human `ideas/`), per-collection LLM-каталог (`llm-catalog`), реестр кандидатов и MCP-сервер. Дополнительно выполнены live public surrogate ingest (1 video + 1 slideshow) и real Tesseract на 6 synthetic golden slides. Это не заменяет пилот личного export и human-reviewed качество. ASR/keyframes и wiki-compilers остаются следующими этапами.
 
+## Короткий путь
+
+Минимальный маршрут «импорт → просмотр → разбор → поиск» на synthetic-примере, работает без личного export и без сети. Установка и проверка окружения — в разделе «Быстрый старт» ниже.
+
+```bash
+sourcefolio quickstart --demo-dir data/quickstart-demo
+sourcefolio serve --archive-dir data/quickstart-demo/archive --derived-dir data/quickstart-demo/derived --vault data/quickstart-demo/vault --open
+```
+
+`quickstart` одной командой складывает synthetic capture в демо-архив, генерирует Obsidian-карточки и печатает готовые next-step команды (повтор вернёт `capture_created: false` — архив идемпотентен). `serve` поднимает локальный браузер: архив, triage-запись и вкладка «Поиск» с поиском и ask прямо в интерфейсе — типичная задача «вопрос → источники → excerpts» закрывается без переключения в CLI или Obsidian. CLI-поиск тоже есть: `sourcefolio search "нейронки" --archive-dir data/quickstart-demo/archive --derived-dir data/quickstart-demo/derived`. Куда двигаться дальше:
+
+- реальный TikTok export, видео и слайдшоу — «Быстрый старт» и «TikTok collections → база знаний»;
+- human/generated зоны vault и ручные заметки — «База знаний: human и generated зоны»;
+- `ask`, `refresh` и регулярный прогон — «Ответы, профили и refresh»; автозапуск refresh по расписанию — `install-schedule` (`--dry-run` печатает команду планировщика без установки);
+- локальный браузер и triage — «Локальный браузер архива»;
+- фиксация результата решения или просмотра — `outcome-new`/`outcome-list` (human-owned `user_outcome` в `<vault>/outcomes/`) или панель «Итог» в drawer источника прямо в браузере;
+- кандидаты в дубли — `dedup-candidates` (read-only отчёт), человеческое решение об объединении — `merge-record`/`merge-list` в `<vault>/merges/`; агент сам ничего не объединяет;
+- классификация по своим проектам — «Проекты и классификация» ниже.
+
+## Проекты и классификация
+
+Если у тебя несколько своих проектов (`data/projects.json`), видео классифицируются по ним двумя независимыми сигналами:
+
+- **collection** — дешёвый deterministic: опциональное поле `collections` у проекта в `projects.json` маппит коллекции TikTok на проект (например `"collections": ["Нейронки"]` у midas). Работает мгновенно на всём архиве без LLM.
+- **llm** — дорогой: `project-fit` матчит captures на проекты через chat model и накапливает индекс в `data/derived/project-fit/index.json` (fit high/medium/low + feature + why). Это `agent_inference`, не факт.
+
+При совпадении сигналов fit берётся максимальный, пометка `llm+collection`. Что это даёт:
+
+```bash
+sourcefolio classify-coverage    # сколько источников классифицировано/нет, per-project counts
+sourcefolio search "ноутки" --project midas           # только источники проекта
+sourcefolio search "аналоги" --project midas --min-fit medium
+```
+
+В браузере (`serve`): chips проектов на карточках архива и результатах поиска, фильтр по проекту в архиве и поиске, секция «Источники проекта» во вкладке проектов (рядом с candidates-аналогами из registry). `classify-coverage` — главная метрика «чего не хватает»: большой `unclassified_sources` означает, что пора прогнать `project-fit` или дописать `collections` в `projects.json`.
+
 ## Главная идея
 
 **Archive everything, extract cheaply, compile selectively, research on demand, rebuild syntheses, verify through outcomes.**

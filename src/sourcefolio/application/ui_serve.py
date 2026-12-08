@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -8,21 +9,32 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 
+from sourcefolio.application.ask import AskQuery, AskRunner, ask_to_dict
 from sourcefolio.application.candidate_notes import CandidateDecisionWriter
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.note import NoteWriter
+from sourcefolio.application.outcomes import OutcomeDraft, OutcomeKind, OutcomeScaffolder
 from sourcefolio.application.ports import ArtifactStore, SourcePacketRepository
+from sourcefolio.application.projection_ports import HumanNoteStore
+from sourcefolio.application.query_log import QueryLog
 from sourcefolio.application.registry_queue import (
     QueueCandidate,
     RegistryQueueBuilder,
 )
-from sourcefolio.application.ui_view import UiViewProjection, display_title_for, registry_view
+from sourcefolio.application.search import SearchIndexBuilder, SearchResult
+from sourcefolio.application.ui_view import (
+    ClassificationReaderLike,
+    UiViewProjection,
+    display_title_for,
+    registry_view,
+)
 from sourcefolio.domain.registry import DecisionStatus
-from sourcefolio.domain.source import SourcePacket
+from sourcefolio.domain.source import CaptureStatus, SourceKind, SourcePacket
 
 _ARTIFACT_PATH = re.compile(r"^/artifacts/(art_[0-9a-f]{64})$")
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{64}$")
@@ -53,6 +65,12 @@ class _Context:
         registry: RegistryQueueBuilder | None = None,
         decision_writer: CandidateDecisionWriter | None = None,
         packets_repository: SourcePacketRepository | None = None,
+        search_builder: SearchIndexBuilder | None = None,
+        ask_runner: AskRunner | None = None,
+        query_log: QueryLog | None = None,
+        classification: ClassificationReaderLike | None = None,
+        projects: Mapping[str, str] | None = None,
+        outcome_store: HumanNoteStore | None = None,
         min_refresh_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
         stamp: Callable[[], object] | None = None,
@@ -64,6 +82,12 @@ class _Context:
         self.registry = registry
         self.decision_writer = decision_writer
         self.packets_repository = packets_repository
+        self.search_builder = search_builder
+        self.ask_runner = ask_runner
+        self.query_log = query_log
+        self.classification = classification
+        self.projects = dict(projects) if projects is not None else {}
+        self.outcome_store = outcome_store
         self.media_types = {
             artifact.artifact_id: artifact.media_type
             for packet in packets.values()
@@ -74,11 +98,15 @@ class _Context:
         self._stamp = stamp or (lambda: None)
         self._document: bytes | None = None
         self._document_stamp: object = _UNSET
+        self._document_gzip: bytes | None = None
+        self._document_gzip_stamp: object = _UNSET
         self._last_refresh: float | None = None
         self._throttle_lock = threading.Lock()
         self.render_lock = threading.Lock()
         self.note_lock = threading.Lock()
         self.decision_lock = threading.Lock()
+        self.search_lock = threading.Lock()
+        self.outcome_lock = threading.Lock()
 
     def refresh_packets(self, *, force: bool = False) -> None:
         repository = self.packets_repository
@@ -118,7 +146,20 @@ class _Context:
                 document = self.projection.render(self.packets.values())
                 self._document = document.content.encode()
                 self._document_stamp = stamp
+                self._document_gzip = None
             return self._document
+
+    def document_etag(self) -> str:
+        self.document()
+        return f'"{hashlib.sha256(repr(self._document_stamp).encode("utf-8")).hexdigest()[:32]}"'
+
+    def gzip_document(self) -> bytes:
+        body = self.document()
+        with self.render_lock:
+            if self._document_gzip is None or self._document_gzip_stamp != self._document_stamp:
+                self._document_gzip = gzip.compress(body, compresslevel=6)
+                self._document_gzip_stamp = self._document_stamp
+            return self._document_gzip
 
 
 def _parse_range(header: str | None, size: int) -> tuple[int, int, bool] | None:
@@ -157,7 +198,7 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._context.refresh_packets()
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", self._context.document())
+            self._send_document()
             return
         if path == "/api/registry":
             self._send_registry()
@@ -185,6 +226,40 @@ class _Handler(BaseHTTPRequestHandler):
             payload = self._read_json()
             if payload is not None:
                 self._update_candidate(payload)
+            return
+        if path == "/api/search":
+            if self._context.search_builder is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "search not configured"})
+                return
+            payload = self._read_json()
+            if payload is not None:
+                self._search(payload)
+            return
+        if path == "/api/ask":
+            if self._context.ask_runner is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ask not configured"})
+                return
+            payload = self._read_json()
+            if payload is not None:
+                self._ask(payload)
+            return
+        if path == "/api/query-event":
+            if self._context.query_log is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "query log not configured"})
+                return
+            payload = self._read_json()
+            if payload is not None:
+                self._record_query_event(payload)
+            return
+        if path == "/api/outcome":
+            if self._context.outcome_store is None:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE, {"error": "outcomes not configured"}
+                )
+                return
+            payload = self._read_json()
+            if payload is not None:
+                self._record_outcome(payload)
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -222,6 +297,306 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "registry not configured"})
             return
         self._send_json(HTTPStatus.OK, registry_view(registry.build()))
+
+    def _query_parts(
+        self, payload: dict[str, object]
+    ) -> (
+        tuple[str, int, str | None, SourceKind | None, CaptureStatus | None, dict[str, object]]
+        | None
+    ):
+        raw_query = payload.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "query is required"})
+            return None
+        raw_limit = payload.get("limit", 10)
+        if (
+            isinstance(raw_limit, bool)
+            or not isinstance(raw_limit, int)
+            or not 1 <= raw_limit <= 100
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid limit"})
+            return None
+        raw_collection = payload.get("collection")
+        if raw_collection is not None and not isinstance(raw_collection, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid collection"})
+            return None
+        raw_kind = payload.get("kind")
+        if raw_kind is not None and (
+            not isinstance(raw_kind, str) or raw_kind not in {item.value for item in SourceKind}
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid kind"})
+            return None
+        raw_status = payload.get("status")
+        if raw_status is not None and (
+            not isinstance(raw_status, str)
+            or raw_status not in {item.value for item in CaptureStatus}
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid status"})
+            return None
+        collection = raw_collection.strip() if isinstance(raw_collection, str) else None
+        kind = SourceKind(raw_kind) if raw_kind is not None else None
+        status = CaptureStatus(raw_status) if raw_status is not None else None
+        filters: dict[str, object] = {"limit": raw_limit}
+        if collection:
+            filters["collection"] = collection
+        if kind is not None:
+            filters["kind"] = kind.value
+        if status is not None:
+            filters["status"] = status.value
+        return (raw_query.strip(), raw_limit, collection or None, kind, status, filters)
+
+    def _artifact_refs(self, result: SearchResult) -> list[dict[str, object]]:
+        packet: SourcePacket | None = None
+        repository = self._context.packets_repository
+        if repository is not None:
+            packet = repository.get(result.source_id, result.capture_id)
+        if packet is None:
+            candidate = self._context.packets.get(result.source_id)
+            if candidate is not None and candidate.capture_id == result.capture_id:
+                packet = candidate
+        if packet is None:
+            return []
+        return [
+            {
+                "artifact_id": artifact.artifact_id,
+                "uri": f"/artifacts/{artifact.artifact_id}",
+                "role": artifact.role.value,
+                "media_type": artifact.media_type,
+                "size_bytes": artifact.size_bytes,
+            }
+            for artifact in packet.artifacts
+        ]
+
+    def _search_result_payload(self, result: SearchResult, rank: int) -> dict[str, object]:
+        return {
+            "rank": rank,
+            "source_id": result.source_id,
+            "capture_id": result.capture_id,
+            "external_id": result.external_id,
+            "title": result.title,
+            "canonical_url": result.canonical_url,
+            "kind": result.kind.value,
+            "status": result.status.value,
+            "collections": list(result.collections),
+            "captured_at": result.captured_at.isoformat(),
+            "relevance_score": result.score,
+            "snippet": result.snippet,
+            "artifacts": self._artifact_refs(result),
+        }
+
+    def _search_project(self, payload: dict[str, object]) -> object:
+        raw_project = payload.get("project")
+        if raw_project is None:
+            return None
+        if not isinstance(raw_project, str) or not raw_project.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid project"})
+            return _UNSET
+        project = raw_project.strip()
+        if self._context.classification is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "project filter is not configured"})
+            return _UNSET
+        if self._context.projects and project not in self._context.projects:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown project"})
+            return _UNSET
+        return project
+
+    def _search(self, payload: dict[str, object]) -> None:
+        parts = self._query_parts(payload)
+        if parts is None:
+            return
+        query, limit, collection, kind, status, filters = parts
+        project = self._search_project(payload)
+        if project is _UNSET:
+            return
+        builder = self._context.search_builder
+        if builder is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "search not configured"})
+            return
+        started = time.perf_counter()
+        try:
+            with self._context.search_lock:
+                index = builder.build()
+                results = index.search(
+                    query,
+                    limit=limit,
+                    collection=collection,
+                    kind=kind,
+                    status=status,
+                )
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            return
+        if isinstance(project, str):
+            filters["project"] = project
+            classification = self._context.classification
+            if classification is not None:
+                allowed = classification.source_ids_for_project(project, min_fit="low")
+                results = tuple(result for result in results if result.source_id in allowed)
+        duration_ms = (time.perf_counter() - started) * 1000
+        query_log = self._context.query_log
+        if query_log is not None:
+            query_log.record_query(
+                "search",
+                query=query,
+                filters=filters,
+                hit_count=len(results),
+                duration_ms=duration_ms,
+            )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "query": query,
+                "count": len(results),
+                "duration_ms": round(duration_ms, 3),
+                "results": [
+                    self._search_result_payload(result, rank)
+                    for rank, result in enumerate(results, start=1)
+                ],
+            },
+        )
+
+    def _ask(self, payload: dict[str, object]) -> None:
+        parts = self._query_parts(payload)
+        if parts is None:
+            return
+        query, limit, collection, kind, status, filters = parts
+        raw_excerpt_limit = payload.get("excerpt_limit", 3)
+        if (
+            isinstance(raw_excerpt_limit, bool)
+            or not isinstance(raw_excerpt_limit, int)
+            or not 0 <= raw_excerpt_limit <= 20
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid excerpt_limit"})
+            return
+        filters["excerpt_limit"] = raw_excerpt_limit
+        runner = self._context.ask_runner
+        if runner is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "ask not configured"})
+            return
+        started = time.perf_counter()
+        try:
+            report = runner.run(
+                AskQuery(
+                    query=query,
+                    limit=limit,
+                    excerpt_limit=raw_excerpt_limit,
+                    collection=collection,
+                    kind=kind,
+                    status=status,
+                )
+            )
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            return
+        duration_ms = (time.perf_counter() - started) * 1000
+        query_log = self._context.query_log
+        if query_log is not None:
+            query_log.record_query(
+                "ask",
+                query=query,
+                filters=filters,
+                hit_count=len(report.citations),
+                duration_ms=duration_ms,
+                status=report.status,
+            )
+        response = ask_to_dict(report)
+        response["provenance"] = "agent_inference"
+        response["duration_ms"] = round(duration_ms, 3)
+        self._send_json(HTTPStatus.OK, response)
+
+    def _record_query_event(self, payload: dict[str, object]) -> None:
+        raw_event = payload.get("event")
+        if raw_event not in ("click", "open"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid event"})
+            return
+        raw_query = payload.get("query")
+        if raw_query is not None and not isinstance(raw_query, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid query"})
+            return
+        raw_source_id = payload.get("source_id")
+        if raw_source_id is not None and not isinstance(raw_source_id, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid source_id"})
+            return
+        raw_capture_id = payload.get("capture_id")
+        if raw_capture_id is not None and not isinstance(raw_capture_id, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid capture_id"})
+            return
+        raw_rank = payload.get("rank")
+        if raw_rank is not None and (
+            isinstance(raw_rank, bool) or not isinstance(raw_rank, int) or raw_rank < 1
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid rank"})
+            return
+        query_log = self._context.query_log
+        if query_log is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "query log not configured"})
+            return
+        query_log.record_event(
+            "click" if raw_event == "click" else "open",
+            query=raw_query,
+            source_id=raw_source_id,
+            capture_id=raw_capture_id,
+            rank=raw_rank,
+        )
+        self._send_json(HTTPStatus.OK, {"recorded": True})
+
+    def _record_outcome(self, payload: dict[str, object]) -> None:
+        store = self._context.outcome_store
+        if store is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "outcomes not configured"})
+            return
+        source_id = payload.get("source_id")
+        if not isinstance(source_id, str) or not source_id.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "source_id is required"})
+            return
+        raw_kind = payload.get("kind")
+        kinds = {item.value for item in OutcomeKind}
+        if not isinstance(raw_kind, str) or raw_kind not in kinds:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid kind"})
+            return
+        raw_rating = payload.get("rating")
+        if raw_rating is not None and (
+            isinstance(raw_rating, bool)
+            or not isinstance(raw_rating, int)
+            or not 1 <= raw_rating <= 5
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid rating"})
+            return
+        raw_text = payload.get("text")
+        if raw_text is not None and not isinstance(raw_text, str):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid text"})
+            return
+        packet = self._context.packets.get(source_id)
+        if packet is None:
+            self._context.refresh_packets(force=True)
+            packet = self._context.packets.get(source_id)
+        if packet is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown source_id"})
+            return
+        title = display_title_for(packet, None)
+        try:
+            draft = OutcomeDraft(
+                title=title,
+                kind=OutcomeKind(raw_kind),
+                date=datetime.now(UTC).date().isoformat(),
+                source_id=source_id,
+                rating=raw_rating,
+                text=raw_text or "",
+            )
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+            return
+        with self._context.outcome_lock:
+            created = OutcomeScaffolder(store).scaffold(draft)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "path": OutcomeScaffolder.path_for(draft),
+                "created": created,
+                "kind": raw_kind,
+                "title": title,
+            },
+        )
 
     def _find_candidate(self, candidate_id: str) -> tuple[str, QueueCandidate] | None:
         registry = self._context.registry
@@ -401,6 +776,27 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send(status, "application/json; charset=utf-8", body, headers)
 
+    def _send_document(self) -> None:
+        context = self._context
+        etag = context.document_etag()
+        if (self.headers.get("If-None-Match") or "").strip() == etag:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        body = context.gzip_document() if accepts_gzip else context.document()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        if accepts_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send(
         self,
         status: HTTPStatus,
@@ -453,6 +849,12 @@ class UiHttpServer:
         registry: RegistryQueueBuilder | None = None,
         decision_writer: CandidateDecisionWriter | None = None,
         packets_repository: SourcePacketRepository | None = None,
+        search_builder: SearchIndexBuilder | None = None,
+        ask_runner: AskRunner | None = None,
+        query_log: QueryLog | None = None,
+        classification: ClassificationReaderLike | None = None,
+        projects: Mapping[str, str] | None = None,
+        outcome_store: HumanNoteStore | None = None,
         host: str = "127.0.0.1",
         port: int = 8765,
         min_refresh_interval: float = 2.0,
@@ -467,11 +869,18 @@ class UiHttpServer:
             registry=registry,
             decision_writer=decision_writer,
             packets_repository=packets_repository,
+            search_builder=search_builder,
+            ask_runner=ask_runner,
+            query_log=query_log,
+            classification=classification,
+            projects=projects,
+            outcome_store=outcome_store,
             min_refresh_interval=min_refresh_interval,
             clock=clock,
             stamp=stamp,
         )
         self._server = _UiHttpServer((host, port), self._context)
+        self._context.gzip_document()
 
     @property
     def address(self) -> tuple[str, int]:

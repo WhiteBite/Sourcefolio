@@ -440,6 +440,30 @@ def test_note_api_rejects_non_json(served: tuple[str, Path]) -> None:
     assert _request(url + "api/note", b"{", headers)[0] == 400
 
 
+def test_document_etag_invalidates_after_note_write(served: tuple[str, Path]) -> None:
+    url, _ = served
+    source_id = _only_item(_request(url)[2])["source_id"]
+    assert isinstance(source_id, str)
+
+    _, headers, _ = _request(url)
+    etag = headers["ETag"]
+    assert etag
+
+    status, _, not_modified = _request(url, headers={"If-None-Match": etag})
+    assert status == 304
+    assert not_modified == b""
+
+    assert (
+        _post(url, {"source_id": source_id, "my_title": "Мой заголовок"}, {"X-Sourcefolio": "1"})[0]
+        == 200
+    )
+
+    status, fresh_headers, fresh = _request(url, headers={"If-None-Match": etag})
+    assert status == 200
+    assert fresh_headers["ETag"] != etag
+    assert _only_item(fresh)["display_title"] == "Мой заголовок"
+
+
 def test_registry_api_returns_empty_queue(served: tuple[str, Path]) -> None:
     url, _ = served
 
