@@ -197,6 +197,12 @@ class _Handler(BaseHTTPRequestHandler):
         sys.stderr.write("ui-serve %s\n" % (format % args))
         sys.stderr.flush()
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     @property
     def _context(self) -> _Context:
         return cast(_UiHttpServer, self.server).context

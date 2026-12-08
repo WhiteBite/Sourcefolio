@@ -60,6 +60,7 @@ SYSTEM_PROMPT = (
     "Use media-rec for film, series, book and game recommendations. "
     "Use meme for humor and entertainment. "
     "Use other only when nothing else fits. "
+    "Write the summary in Russian. "
     "Never invent facts that are absent from the item metadata."
 )
 
@@ -70,7 +71,7 @@ _MAX_ASPECTS = 3
 _MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _INDEX_VERSION = 1
-_GENERATOR_VERSION = "1"
+_GENERATOR_VERSION = "2"
 
 
 def _as_str(value: object) -> str:

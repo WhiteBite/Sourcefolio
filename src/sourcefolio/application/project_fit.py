@@ -47,6 +47,7 @@ SYSTEM_PROMPT = (
     "project_id must be one of the provided project ids. "
     "If the item is a generic or irrelevant meme, set relevant to false "
     "and matches to an empty array. "
+    "Write summary, feature and why in Russian. "
     "Never invent facts that are absent from the item metadata."
 )
 
@@ -58,7 +59,7 @@ _MAX_ATTEMPTS = 5
 _DRY_RUN_PREVIEWS = 2
 _MAX_IRRELEVANT = 20
 _INDEX_VERSION = 1
-_GENERATOR_VERSION = "1"
+_GENERATOR_VERSION = "2"
 PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
