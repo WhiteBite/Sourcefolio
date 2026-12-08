@@ -29,6 +29,7 @@ from sourcefolio.adapters.filesystem import (
     FileSystemRegistryRouteStore,
     FileSystemRegistrySnapshotStore,
     FileSystemRepoReader,
+    FileSystemResourceEnrichmentIndex,
     FileSystemSourcePacketRepository,
 )
 from sourcefolio.adapters.filesystem.atomic import ImmutableStoreConflict, write_immutable_bytes
@@ -166,6 +167,14 @@ from sourcefolio.application.registry_queue import RegistryQueueBuilder
 from sourcefolio.application.registry_views import RegistryViewProjection
 from sourcefolio.application.repo_catalog import RepoCatalogQuery, RepoCatalogRunner
 from sourcefolio.application.repo_nodes import RepoNodeProjection
+from sourcefolio.application.resource_enrichment import (
+    ResourceEnrichmentQuery,
+    ResourceEnrichmentRunner,
+)
+from sourcefolio.application.resource_enrichment import (
+    parse_index as parse_resource_index,
+)
+from sourcefolio.application.resource_library import ResourceReader, resource_record_view
 from sourcefolio.application.schedule import install_schedule, uninstall_schedule
 from sourcefolio.application.search import SearchIndexBuilder
 from sourcefolio.application.search_evaluation import SearchEvaluationSet, SearchEvaluator
@@ -341,6 +350,14 @@ def _build_classification_reader(
 
 def _build_aspect_reader(derived_root: Path) -> AspectReader:
     return AspectReader(parse_aspect_index(FileSystemAspectFitIndex(derived_root).load()))
+
+
+def _build_resource_reader(derived_root: Path) -> ResourceReader:
+    snapshot = FileSystemRegistrySnapshotStore(derived_root).load_latest()
+    return ResourceReader(
+        parse_resource_index(FileSystemResourceEnrichmentIndex(derived_root).load()),
+        snapshot.candidates if snapshot is not None else (),
+    )
 
 
 def _with_profiles(projects: tuple[Project, ...], profiles_root: Path) -> tuple[Project, ...]:
@@ -1297,6 +1314,7 @@ def _ui_data_stamp(vault_root: Path, derived_root: Path) -> Callable[[], object]
             _newest_mtime(derived_root / "registry", "latest.json"),
             _newest_mtime(derived_root / "project-fit", "index.json"),
             _newest_mtime(derived_root / "aspect-fit", "index.json"),
+            _newest_mtime(derived_root / "resource-enrichment", "index.json"),
         )
 
     return stamp
@@ -1329,6 +1347,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
     )
     project_names = {project.id: project.name for project in serve_projects}
     aspect_reader = _build_aspect_reader(derived_root)
+    resource_reader = _build_resource_reader(derived_root)
     projection = UiViewProjection(
         packets=packets_repository,
         artifacts=artifacts,
@@ -1343,6 +1362,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         projects=project_names,
         aspect_reader=aspect_reader,
         aspect_tags=ASPECT_TAGS,
+        resource_reader=resource_reader,
     )
     max_text_bytes = int(getattr(args, "max_text_kb", 1024)) * 1024
     search_builder = SearchIndexBuilder(
@@ -2083,6 +2103,85 @@ def _aspect_fit(args: argparse.Namespace) -> int:
     }
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 1 if report.failed else 0
+
+
+def _resource_enrich(args: argparse.Namespace) -> int:
+    config = resolve_llm_config(
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
+    derived_root = Path(args.derived_dir).resolve()
+    if FileSystemRegistrySnapshotStore(derived_root).load_latest() is None:
+        print("no registry snapshot: run sourcefolio registry-build first", file=sys.stderr)
+    report = ResourceEnrichmentRunner(
+        snapshots=FileSystemRegistrySnapshotStore(derived_root),
+        routes=FileSystemRegistryRouteStore(derived_root),
+        client=OpenAIChatClient(
+            OpenAIChatConfig(
+                base_url=config.base_url,
+                api_key=config.api_key,
+                model=config.model,
+                max_tokens=getattr(args, "max_tokens", None),
+            )
+        ),
+        cache=FileSystemLlmCache(derived_root, namespace=ResourceEnrichmentRunner.CACHE_NAMESPACE),
+        index=FileSystemResourceEnrichmentIndex(derived_root),
+        model=config.model,
+        progress=_project_fit_progress,
+    ).run(
+        ResourceEnrichmentQuery(
+            limit=args.limit,
+            refresh=args.refresh,
+            dry_run=args.dry_run,
+            concurrency=args.concurrency,
+            batch_size=int(getattr(args, "batch_size", 8) or 8),
+        )
+    )
+    if report.dry_run:
+        print(f"dry-run: {report.items_scanned} resource(s) planned", file=sys.stderr)
+        for position, (system_prompt, user_prompt) in enumerate(report.previews, start=1):
+            print(f"--- preview {position} system ---", file=sys.stderr)
+            print(system_prompt, file=sys.stderr)
+            print(f"--- preview {position} user ---", file=sys.stderr)
+            print(user_prompt, file=sys.stderr)
+    output = {
+        "model": report.model,
+        "snapshot_id": report.snapshot_id,
+        "items_scanned": report.items_scanned,
+        "processed": report.processed,
+        "skipped_cached": report.skipped_cached,
+        "failed": report.failed,
+        "per_kind": dict(report.per_kind),
+        "dry_run": report.dry_run,
+        "index_path": str(derived_root / "resource-enrichment" / "index.json"),
+        "results": [
+            {
+                "key": item.key,
+                "status": item.status,
+                "error": item.error,
+            }
+            for item in report.results
+        ],
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 1 if report.failed else 0
+
+
+def _resource_library(args: argparse.Namespace) -> int:
+    derived_root = Path(args.derived_dir).resolve()
+    reader = _build_resource_reader(derived_root)
+    resources = reader.all_resources()
+    if args.kind:
+        resources = tuple(record for record in resources if record.kind == args.kind.strip())
+    output = {
+        "enriched": reader.has_enrichment,
+        "count": len(resources),
+        "index_path": str(derived_root / "resource-enrichment" / "index.json"),
+        "resources": [resource_record_view(record) for record in resources],
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
 
 
 def _registry_extract(args: argparse.Namespace) -> int:
@@ -3815,6 +3914,32 @@ def _build_parser() -> argparse.ArgumentParser:
     aspect_coverage.add_argument("--archive-dir", default="data/archive")
     aspect_coverage.add_argument("--derived-dir", default="data/derived")
     aspect_coverage.set_defaults(handler=_aspect_coverage)
+
+    resource_enrich = subcommands.add_parser(
+        "resource-enrich",
+        help="enrich registry resource candidates with canonical urls and descriptions",
+    )
+    resource_enrich.add_argument("--derived-dir", default="data/derived")
+    resource_enrich.add_argument("--limit", type=int, help="process at most N candidates")
+    resource_enrich.add_argument("--concurrency", type=int, default=1)
+    resource_enrich.add_argument("--batch-size", type=int, default=8)
+    resource_enrich.add_argument("--max-tokens", type=int)
+    resource_enrich.add_argument(
+        "--refresh", action="store_true", help="ignore the cache and re-query"
+    )
+    resource_enrich.add_argument("--dry-run", action="store_true", help="report without writing")
+    resource_enrich.add_argument("--base-url")
+    resource_enrich.add_argument("--api-key")
+    resource_enrich.add_argument("--model")
+    resource_enrich.set_defaults(handler=_resource_enrich)
+
+    resource_library = subcommands.add_parser(
+        "resource-library",
+        help="print the merged resource library as JSON; read-only",
+    )
+    resource_library.add_argument("--derived-dir", default="data/derived")
+    resource_library.add_argument("--kind", help="keep only candidates of this kind")
+    resource_library.set_defaults(handler=_resource_library)
 
     evaluate = subcommands.add_parser(
         "search-evaluate",

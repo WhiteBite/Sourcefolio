@@ -335,6 +335,22 @@ def _payload(page: bytes) -> dict[str, object]:
     return parsed
 
 
+def _wait_document(
+    url: str,
+    needle: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, str], bytes]:
+    deadline = time.monotonic() + timeout
+    status, headers_out, body = _request(url, headers=headers)
+    while time.monotonic() < deadline:
+        if status == 200 and _DATA_SCRIPT.search(body) and (needle is None or needle in body):
+            break
+        time.sleep(0.05)
+        status, headers_out, body = _request(url, headers=headers)
+    return status, headers_out, body
+
+
 def _only_item(page: bytes) -> dict[str, object]:
     items = _payload(page)["items"]
     assert isinstance(items, list) and len(items) == 1
@@ -345,7 +361,7 @@ def _only_item(page: bytes) -> dict[str, object]:
 
 def test_serves_page_with_embedded_payload(served: tuple[str, Path]) -> None:
     url, _ = served
-    status, headers, body = _request(url)
+    status, headers, body = _wait_document(url)
     assert status == 200
     assert headers["Content-Type"] == "text/html; charset=utf-8"
     item = _only_item(body)
@@ -357,7 +373,7 @@ def test_serves_page_with_embedded_payload(served: tuple[str, Path]) -> None:
 
 def test_serves_artifact_with_range_support(served: tuple[str, Path]) -> None:
     url, _ = served
-    item = _only_item(_request(url)[2])
+    item = _only_item(_wait_document(url)[2])
     artifacts = item["artifacts"]
     assert isinstance(artifacts, list)
     artifact = artifacts[0]
@@ -391,7 +407,7 @@ def test_unknown_paths_return_json_404(served: tuple[str, Path]) -> None:
 
 def test_note_api_updates_human_note_and_annotation(served: tuple[str, Path]) -> None:
     url, vault = served
-    source_id = _only_item(_request(url + "index.html")[2])["source_id"]
+    source_id = _only_item(_wait_document(url + "index.html")[2])["source_id"]
     assert isinstance(source_id, str)
     note = vault / "ideas" / f"{source_id}.md"
 
@@ -406,7 +422,10 @@ def test_note_api_updates_human_note_and_annotation(served: tuple[str, Path]) ->
     )
     assert status == 200
     assert body["display_title"] == "Мой заголовок"
-    assert _only_item(_request(url)[2])["display_title"] == "Мой заголовок"
+    assert (
+        _only_item(_wait_document(url, "Мой заголовок".encode())[2])["display_title"]
+        == "Мой заголовок"
+    )
 
     status, body = _post(
         url, {"source_id": source_id, "clear": ["my_title"]}, {"X-Sourcefolio": "1"}
@@ -419,7 +438,7 @@ def test_note_api_updates_human_note_and_annotation(served: tuple[str, Path]) ->
 
 def test_note_api_rejects_bad_requests(served: tuple[str, Path]) -> None:
     url, _ = served
-    source_id = _only_item(_request(url)[2])["source_id"]
+    source_id = _only_item(_wait_document(url)[2])["source_id"]
     guarded = {"X-Sourcefolio": "1"}
 
     assert _post(url, {"source_id": source_id, "status": "keep"})[0] == 403
@@ -442,7 +461,7 @@ def test_note_api_rejects_non_json(served: tuple[str, Path]) -> None:
 
 def test_document_etag_invalidates_after_note_write(served: tuple[str, Path]) -> None:
     url, _ = served
-    source_id = _only_item(_request(url)[2])["source_id"]
+    source_id = _only_item(_wait_document(url)[2])["source_id"]
     assert isinstance(source_id, str)
 
     _, headers, _ = _request(url)
@@ -458,7 +477,12 @@ def test_document_etag_invalidates_after_note_write(served: tuple[str, Path]) ->
         == 200
     )
 
-    status, fresh_headers, fresh = _request(url, headers={"If-None-Match": etag})
+    deadline = time.monotonic() + 10
+    while True:
+        status, fresh_headers, fresh = _request(url, headers={"If-None-Match": etag})
+        if status != 304 or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
     assert status == 200
     assert fresh_headers["ETag"] != etag
     assert _only_item(fresh)["display_title"] == "Мой заголовок"
@@ -656,7 +680,13 @@ def test_late_packet_becomes_visible(tmp_path: Path) -> None:
     try:
         source_id = add_packet(archive, "late-1", "Поздний ролик")
 
+        deadline = time.monotonic() + 10
         status, _, body = _request(server.url)
+        while time.monotonic() < deadline:
+            if status == 200 and source_id.encode("utf-8") in body:
+                break
+            time.sleep(0.05)
+            status, _, body = _request(server.url)
         assert status == 200
         assert source_id in body.decode("utf-8")
 

@@ -98,6 +98,48 @@ class AspectReaderLike(Protocol):
     def source_ids_for_aspect(self, tag: str, *, min_confidence: str = "low") -> frozenset[str]: ...
 
 
+class ResourceRecordLike(Protocol):
+    @property
+    def key(self) -> str: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def url(self) -> str | None: ...
+
+    @property
+    def url_source(self) -> str | None: ...
+
+    @property
+    def one_liner(self) -> str: ...
+
+    @property
+    def confidence(self) -> str | None: ...
+
+    @property
+    def mention_count(self) -> int: ...
+
+    @property
+    def project_id(self) -> str: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def source_ids(self) -> tuple[str, ...]: ...
+
+
+class ResourceReaderLike(Protocol):
+    @property
+    def has_enrichment(self) -> bool: ...
+
+    def all_resources(self) -> tuple[ResourceRecordLike, ...]: ...
+
+
 def _artifact_view(
     artifact: ArtifactRef, artifacts: ArtifactLocator, uri_prefix: str = ""
 ) -> dict[str, object]:
@@ -329,6 +371,7 @@ class UiViewProjection:
         projects: Mapping[str, str] | None = None,
         aspect_reader: AspectReaderLike | None = None,
         aspect_tags: tuple[str, ...] = (),
+        resource_reader: ResourceReaderLike | None = None,
     ) -> None:
         if limit is not None and limit < 1:
             raise ValueError("limit must be at least 1")
@@ -347,6 +390,7 @@ class UiViewProjection:
         self._projects = dict(projects) if projects is not None else {}
         self._aspect_reader = aspect_reader
         self._aspect_tags = aspect_tags
+        self._resource_reader = resource_reader
 
     def _project_matches_view(self, source_id: str) -> list[dict[str, object]]:
         if self._classification is None:
@@ -547,7 +591,33 @@ class UiViewProjection:
             ]
         if self._aspect_reader is not None:
             payload["aspects"] = [{"tag": tag} for tag in self._aspect_tags]
+        if self._resource_reader is not None:
+            payload["resources"] = self._resources_view()
         return payload
+
+    def _resources_view(self) -> dict[str, object]:
+        reader = self._resource_reader
+        if reader is None:
+            return {"enriched": False, "items": []}
+        items: list[dict[str, object]] = []
+        for record in reader.all_resources():
+            items.append(
+                {
+                    "key": record.key,
+                    "kind": record.kind,
+                    "name": record.name,
+                    "url": record.url,
+                    "url_source": record.url_source,
+                    "one_liner": record.one_liner,
+                    "confidence": record.confidence,
+                    "mention_count": record.mention_count,
+                    "project_id": record.project_id,
+                    "project_name": self._projects.get(record.project_id, record.project_id),
+                    "title": record.title,
+                    "source_ids": list(record.source_ids),
+                }
+            )
+        return {"enriched": reader.has_enrichment, "items": items}
 
 
 def _visual_view(note: VisualNote) -> dict[str, object]:
@@ -1125,6 +1195,33 @@ input[type='checkbox'] { accent-color: var(--accent); }
 }
 .excerpt-kind { color: var(--accent-strong); font-weight: 600; }
 .excerpt-text { margin: 0; font-size: 12.5px; white-space: pre-wrap; }
+.rnotice {
+  margin: 0 0 12px; padding: 9px 13px; font-size: 12.5px;
+  border: 1px dashed var(--border-strong); border-radius: var(--r-sm);
+  color: var(--text-muted); background: var(--surface);
+}
+.rnotice code {
+  font-family: var(--mono); font-size: 11.5px; color: var(--accent-strong);
+}
+.rcard .title { overflow-wrap: anywhere; }
+.rlink {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11.5px; color: var(--accent-strong); text-decoration: none;
+  font-family: var(--mono); overflow-wrap: anywhere;
+}
+.rlink:hover { text-decoration: underline; }
+.rlink svg { width: 11px; height: 11px; flex: 0 0 auto; }
+.rdetail { margin-top: 9px; border-top: 1px solid var(--border); padding-top: 9px; }
+.rdetail .ddesc { font-size: 12.5px; }
+.rsources { display: flex; flex-direction: column; gap: 5px; margin-top: 8px; }
+.rsrc {
+  display: flex; align-items: baseline; gap: 7px; padding: 5px 8px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2);
+  color: var(--text); font: inherit; font-size: 12px; cursor: pointer; text-align: left;
+}
+.rsrc:hover { border-color: var(--accent); }
+.rsrc .n { color: var(--text-faint); font-size: 10.5px; font-family: var(--mono); }
+.rconf { font-size: 10.5px; color: var(--text-faint); }
 @media (max-width: 860px) {
   .drawer { width: 100vw; max-width: none; min-width: 0; }
 }
@@ -1152,6 +1249,8 @@ input[type='checkbox'] { accent-color: var(--accent); }
         aria-pressed="false">Поиск</button>
       <button type="button" id="v-projects" data-view="projects"
         aria-pressed="false">Проекты</button>
+      <button type="button" id="v-resources" data-view="resources"
+        aria-pressed="false">Ресурсы</button>
     </div>
     <div class="search" id="archive-search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1287,6 +1386,24 @@ input[type='checkbox'] { accent-color: var(--accent); }
   <div id="p-sources" class="grid"></div>
   <button id="p-sources-more" class="show-more" hidden></button>
 </main>
+<main class="wrap" id="view-resources" hidden>
+  <div class="filters">
+    <label>Тип
+      <select id="r-kind"><option value="">Любые</option></select>
+    </label>
+    <label class="check">Только со ссылками
+      <input type="checkbox" id="r-linked">
+    </label>
+    <span class="result-count" id="r-count"></span>
+  </div>
+  <div class="searchbox">
+    <input id="r-q" type="search" autocomplete="off"
+      placeholder="Фильтр ресурсов: название, описание…">
+  </div>
+  <p class="hint" id="r-notice" hidden></p>
+  <div id="r-grid" class="grid"></div>
+  <button id="r-more" class="show-more" hidden></button>
+</main>
 <div id="backdrop" class="backdrop" hidden></div>
 <aside id="drawer" class="drawer" role="dialog" aria-modal="true" hidden></aside>
 <script id="sourcefolio-data" type="application/json">__SOURCEFOLIO_DATA__</script>
@@ -1352,6 +1469,14 @@ input[type='checkbox'] { accent-color: var(--accent); }
   var fAspectWrap = document.getElementById('f-aspect-wrap');
   var sAspect = document.getElementById('s-aspect');
   var sAspectWrap = document.getElementById('s-aspect-wrap');
+  var viewResources = document.getElementById('view-resources');
+  var rQ = document.getElementById('r-q');
+  var rKind = document.getElementById('r-kind');
+  var rLinked = document.getElementById('r-linked');
+  var rCount = document.getElementById('r-count');
+  var rGrid = document.getElementById('r-grid');
+  var rMore = document.getElementById('r-more');
+  var rNotice = document.getElementById('r-notice');
 
   var KIND_LABELS = {
     video: 'видео', slideshow: 'слайдшоу', web_page: 'страница',
@@ -1412,7 +1537,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
   var state = { shown: CHUNK, openId: null, list: [], index: -1, candidateId: null,
     view: 'archive', projectId: null, searchQuery: '', navIds: [], returnFocus: null,
     projectTab: 'candidates', projectShown: CHUNK, projectSourcesShown: CHUNK,
-    searchIds: [], outcome: null };
+    searchIds: [], outcome: null, resourceShown: CHUNK };
   var cards = {};
   var chipEls = [];
 
@@ -2303,11 +2428,171 @@ input[type='checkbox'] { accent-color: var(--accent); }
     });
   }
 
+  var RESOURCE_KIND_ORDER = ['tool', 'repository', 'service', 'library', 'model', 'dataset'];
+
+  function resourcesData() {
+    if (data.resources && data.resources.items) { return data.resources; }
+    return { enriched: false, items: [] };
+  }
+
+  function resourceMatches(resource, term) {
+    if (rKind.value && resource.kind !== rKind.value) { return false; }
+    if (rLinked.checked && !resource.url) { return false; }
+    if (!term) { return true; }
+    var hay = [resource.name, resource.key, resource.one_liner, resource.title]
+      .filter(Boolean).join(' ').toLowerCase();
+    return hay.indexOf(term) !== -1;
+  }
+
+  function resourceDomain(url) {
+    var parts = String(url || '').split('//');
+    var host = parts.length > 1 ? parts[1] : parts[0];
+    return host.split('/')[0] || url;
+  }
+
+  function buildResourceCard(resource) {
+    var card = el('article', 'card rcard');
+    var body = el('div', 'body');
+    body.appendChild(el('h2', 'title', resource.name || resource.title || resource.key));
+    var meta = el('div', 'pmeta');
+    meta.appendChild(el('span', 'tag', candKindLabel(resource.kind)));
+    meta.appendChild(el('span', 'pcount', resource.mention_count + ' видео'));
+    if (resource.project_id) {
+      meta.appendChild(el('span', 'pfit low', resource.project_name || resource.project_id));
+    }
+    if (resource.confidence) {
+      var conf = FIT_LABELS[resource.confidence] || resource.confidence;
+      meta.appendChild(el('span', 'rconf', 'уверенность: ' + conf));
+    }
+    body.appendChild(meta);
+    if (resource.one_liner) {
+      body.appendChild(el('p', 'summary', resource.one_liner));
+    }
+    if (resource.url) {
+      var link = el('a', 'rlink', resourceDomain(resource.url));
+      link.href = resource.url;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.appendChild(icon('external'));
+      if (resource.url_source === 'key') { link.title = 'ссылка выведена из ключа'; }
+      body.appendChild(link);
+    }
+    card.appendChild(body);
+    card.tabIndex = 0;
+    var toggle = function () { toggleResourceDetail(card, resource); };
+    card.addEventListener('click', function (e) {
+      if (e.target.closest('a')) { return; }
+      toggle();
+    });
+    card.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggle();
+      }
+    });
+    return card;
+  }
+
+  function toggleResourceDetail(card, resource) {
+    var existing = card.querySelector('.rdetail');
+    if (existing) {
+      existing.parentNode.removeChild(existing);
+      return;
+    }
+    var body = card.querySelector('.body');
+    var detail = el('div', 'rdetail');
+    if (resource.one_liner) { detail.appendChild(el('p', 'ddesc', resource.one_liner)); }
+    var origin = resource.url_source === 'key' ? 'из ключа' : 'LLM';
+    var metaLine = 'ключ: ' + resource.key;
+    if (resource.url_source) { metaLine += ' · ссылка: ' + origin; }
+    detail.appendChild(el('p', 'rconf', metaLine));
+    var ids = resource.source_ids || [];
+    if (ids.length) {
+      var sources = el('div', 'rsources');
+      ids.forEach(function (sourceId, position) {
+        var item = itemBySourceId(sourceId);
+        var button = el('button', 'rsrc');
+        button.type = 'button';
+        button.appendChild(el('span', 'n', String(position + 1)));
+        var label = item ? item.display_title : sourceId.slice(0, 16);
+        button.appendChild(el('span', null, label));
+        button.addEventListener('click', function (e) {
+          e.stopPropagation();
+          openDrawer(sourceId, null, button);
+        });
+        sources.appendChild(button);
+      });
+      detail.appendChild(sources);
+    } else {
+      detail.appendChild(el('p', 'rconf', 'нет привязанных видео'));
+    }
+    body.appendChild(detail);
+  }
+
+  function renderResources() {
+    rGrid.textContent = '';
+    var resources = resourcesData();
+    var term = rQ.value.trim().toLowerCase();
+    var items = resources.items.filter(function (resource) {
+      return resourceMatches(resource, term);
+    });
+    rNotice.hidden = true;
+    if (!resources.enriched) {
+      rNotice.textContent = '';
+      rNotice.appendChild(el('span', null, 'Ресурсы ещё не обогащены. Запусти: '));
+      rNotice.appendChild(el('code', null, 'sourcefolio resource-enrich'));
+      rNotice.hidden = false;
+    }
+    if (!resources.items.length) {
+      var emptyBox = el('div', 'empty');
+      emptyBox.style.gridColumn = '1 / -1';
+      if (!resources.enriched) {
+        emptyBox.appendChild(el('p', null,
+          'Ресурсы ещё не обогащены. Запусти: sourcefolio resource-enrich'));
+      } else {
+        emptyBox.appendChild(el('p', null, 'Нет ресурсов в реестре.'));
+      }
+      rGrid.appendChild(emptyBox);
+      rCount.textContent = '0 ресурсов';
+      updateChunkButton(rMore, 0, 0);
+      return;
+    }
+    var rendered = 0;
+    var grouped = 0;
+    RESOURCE_KIND_ORDER.forEach(function (kind) {
+      if (rendered >= state.resourceShown) { return; }
+      var group = items.filter(function (resource) { return resource.kind === kind; });
+      if (!group.length) { return; }
+      var head = el('h3', 'cgroup', candKindLabel(kind) + ' · ' + group.length);
+      head.style.gridColumn = '1 / -1';
+      rGrid.appendChild(head);
+      grouped += 1;
+      group.forEach(function (resource) {
+        if (rendered >= state.resourceShown) { return; }
+        rGrid.appendChild(buildResourceCard(resource));
+        rendered += 1;
+      });
+    });
+    if (!grouped) {
+      var nothing = el('div', 'empty');
+      nothing.style.gridColumn = '1 / -1';
+      nothing.appendChild(el('p', null, 'Ничего не найдено.'));
+      rGrid.appendChild(nothing);
+    }
+    rCount.textContent = 'Показано ' + rendered + ' из ' + items.length +
+      ' · всего ' + resources.items.length;
+    updateChunkButton(rMore, rendered, items.length);
+  }
+
   function switchView(view) {
-    state.view = view === 'projects' || view === 'search' ? view : 'archive';
+    if (view !== 'projects' && view !== 'search' && view !== 'resources') {
+      view = 'archive';
+    }
+    state.view = view;
     viewArchive.hidden = state.view !== 'archive';
     viewSearch.hidden = state.view !== 'search';
     viewProjects.hidden = state.view !== 'projects';
+    viewResources.hidden = state.view !== 'resources';
     archiveSearch.hidden = state.view !== 'archive';
     var buttons = viewSwitch.querySelectorAll('button');
     for (var i = 0; i < buttons.length; i++) {
@@ -2318,6 +2603,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
     if (state.view === 'archive') { render(false); }
     if (state.view === 'search') { sQuery.focus(); }
     if (state.view === 'projects') { renderProjects(); }
+    if (state.view === 'resources') { renderResources(); }
   }
 
   function matches(item, term, collection, kind, status, noteStatus, described, project, aspect) {
@@ -3660,6 +3946,30 @@ input[type='checkbox'] { accent-color: var(--accent); }
   buildProjectOptions();
   buildClassificationFilters();
   buildAspectFilters();
+
+  RESOURCE_KIND_ORDER.forEach(function (kind) {
+    var option = document.createElement('option');
+    option.value = kind;
+    option.textContent = candKindLabel(kind);
+    rKind.appendChild(option);
+  });
+
+  rQ.addEventListener('input', function () {
+    state.resourceShown = CHUNK;
+    renderResources();
+  });
+  rKind.addEventListener('change', function () {
+    state.resourceShown = CHUNK;
+    renderResources();
+  });
+  rLinked.addEventListener('change', function () {
+    state.resourceShown = CHUNK;
+    renderResources();
+  });
+  rMore.addEventListener('click', function () {
+    state.resourceShown += STEP;
+    renderResources();
+  });
 
   viewSwitch.addEventListener('click', function (e) {
     var button = e.target.closest('button[data-view]');

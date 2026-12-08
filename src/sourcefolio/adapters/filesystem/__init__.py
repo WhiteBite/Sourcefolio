@@ -6,6 +6,9 @@ from sourcefolio.adapters.filesystem.project_fit_index import FileSystemProjectF
 from sourcefolio.adapters.filesystem.registry_routes import FileSystemRegistryRouteStore
 from sourcefolio.adapters.filesystem.registry_snapshots import FileSystemRegistrySnapshotStore
 from sourcefolio.adapters.filesystem.repo_reader import FileSystemRepoReader
+from sourcefolio.adapters.filesystem.resource_enrichment_index import (
+    FileSystemResourceEnrichmentIndex,
+)
 
 __all__ = [
     "FileSystemArtifactStore",
@@ -15,5 +18,6 @@ __all__ = [
     "FileSystemRegistryRouteStore",
     "FileSystemRegistrySnapshotStore",
     "FileSystemRepoReader",
+    "FileSystemResourceEnrichmentIndex",
     "FileSystemSourcePacketRepository",
 ]

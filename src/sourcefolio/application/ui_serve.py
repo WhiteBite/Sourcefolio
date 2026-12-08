@@ -167,6 +167,11 @@ class _Context:
             self.packets = dict(packets)
             self.media_types = media_types
 
+    def request_rebuild(self) -> None:
+        with self.render_lock:
+            self._last_rebuild_start = 0.0
+        self._ensure_async_rebuild()
+
     def _stamp_snapshot(self) -> tuple[object, tuple[tuple[str, object], ...]]:
         return (
             self._stamp(),
@@ -198,7 +203,16 @@ class _Context:
             if fresh or self._rebuild_active:
                 return
             now = self._clock()
-            if self._document is not None and now - self._last_rebuild_start < 15.0:
+            previous = self._document_stamp
+            packets_changed = (
+                isinstance(previous, tuple) and len(previous) == 2 and stamp[1] != previous[1]
+            )
+            throttled = (
+                self._document is not None
+                and not packets_changed
+                and now - self._last_rebuild_start < 15.0
+            )
+            if throttled:
                 return
             self._rebuild_active = True
             self._last_rebuild_start = now
@@ -383,13 +397,6 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def _read_json(self) -> dict[str, object] | None:
-        if self.headers.get("X-Sourcefolio") != "1":
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "missing X-Sourcefolio header"})
-            return None
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip()
-        if content_type != "application/json":
-            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected json"})
-            return None
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
@@ -400,8 +407,16 @@ class _Handler(BaseHTTPRequestHandler):
         if length > _MAX_BODY_BYTES:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "body is too large"})
             return None
+        raw = self.rfile.read(length)
+        if self.headers.get("X-Sourcefolio") != "1":
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "missing X-Sourcefolio header"})
+            return None
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+        if content_type != "application/json":
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected json"})
+            return None
         try:
-            parsed: object = json.loads(self.rfile.read(length).decode("utf-8"))
+            parsed: object = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
             return None
@@ -789,6 +804,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "title": title,
             },
         )
+        self._context.request_rebuild()
 
     def _find_candidate(self, candidate_id: str) -> tuple[str, QueueCandidate] | None:
         registry = self._context.registry
@@ -859,6 +875,7 @@ class _Handler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {"note": result.note, "created": result.created, "applied": result.applied},
         )
+        self._context.request_rebuild()
 
     def _update_note(self, payload: dict[str, object]) -> None:
         source_id = payload.get("source_id")
@@ -914,6 +931,7 @@ class _Handler(BaseHTTPRequestHandler):
         if "my_title" in texts or "my_title" in raw_clear:
             response["display_title"] = display_title_for(packet, texts.get("my_title"))
         self._send_json(HTTPStatus.OK, response)
+        self._context.request_rebuild()
 
     def _send_artifact(self, artifact_id: str) -> None:
         if _ARTIFACT_ID.fullmatch(artifact_id) is None:
