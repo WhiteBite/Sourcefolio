@@ -190,7 +190,9 @@ class LexicalSearchIndex:
 
     @staticmethod
     def _snippet(content: str, terms: list[str], width: int = 240) -> str:
-        normalized = " ".join(content.split())
+        cleaned = re.sub(r"https?://\S+", " ", content)
+        cleaned = re.sub(r"\b\S{40,}\b", " ", cleaned)
+        normalized = " ".join(cleaned.split())
         folded = normalized.casefold()
         positions = [folded.find(term) for term in terms if folded.find(term) >= 0]
         if not positions:
