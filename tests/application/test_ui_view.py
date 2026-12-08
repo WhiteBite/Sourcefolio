@@ -916,7 +916,13 @@ def test_ui_view_has_outcome_panel(tmp_path: Path) -> None:
     html = read_page(tmp_path)
 
     assert "/api/outcome" in html
+    assert "/api/outcome-check?source_id=" in html
     assert "postOutcome" in html
+    assert "loadOutcome" in html
+    assert "normalizeOutcomePayload" in html
+    assert "payload.records[0]" in html
+    assert "outcomeStatusText" in html
+    assert "var value = parseInt(star.getAttribute('data-value'), 10);" in html
     assert "buildOutcomeSection" in html
     assert "Посмотрел" in html
     assert "Бросил" in html
@@ -925,3 +931,73 @@ def test_ui_view_has_outcome_panel(tmp_path: Path) -> None:
     assert "watched" in html
     assert "abandoned" in html
     assert "уже записано ранее" in html
+
+
+def test_ui_view_search_results_dedupe_numeric_titles_and_navigation(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert "function dedupeSearchResults" in html
+    assert "function displaySearchTitle" in html
+    assert "function isNumericIdTitle" in html
+    assert "state.searchIds = results.map" in html
+    assert "openDrawer(item.source_id, ids, origin || null);" in html
+    assert "results.length + ' источников · '" in html
+    assert "item.description" in html
+    assert "item.author" in html
+    assert "'Источник ' + shortId" in html
+
+
+def test_ui_view_hides_archive_filter_on_search_and_focuses_query(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert 'id="archive-search"' in html
+    assert "archiveSearch.hidden = state.view !== 'archive';" in html
+    assert "if (state.view === 'search') { sQuery.focus(); }" in html
+
+
+def test_ui_view_drawer_has_sticky_actions_and_focus_management(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert ".sticky-actions" in html
+    assert "position: sticky; top: 0" in html
+    assert "buildStickyActions" in html
+    assert "appendTriageButtons(triage, item);" in html
+    assert "appendOutcomeStars(outcome, item);" in html
+    assert "клавиши 1-4: оставить / не нужно / разобрано / инбокс" in html
+    assert "setBackgroundInert" in html
+    assert "restoreTriggerFocus" in html
+    assert "state.navIds" in html
+    assert "count.textContent = (state.index + 1) + ' / ' + state.navIds.length;" in html
+    assert html.index("if (e.key === 'Escape')") < html.index(
+        "if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')"
+    )
+
+
+def test_ui_view_projects_tabs_and_chunked_rendering(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    html = read_page(tmp_path)
+
+    assert 'id="p-tab-candidates"' in html
+    assert 'id="p-tab-sources"' in html
+    assert 'id="p-candidates-more"' in html
+    assert 'id="p-sources-more"' in html
+    assert "var CHUNK = 60;" in html
+    assert "function syncProjectTabs" in html
+    assert "entries.slice(0, state.projectSourcesShown)" in html
+    assert "var slice = items.slice(0, state.shown);" in html
+    assert "if (items.length > state.shown)" in html
