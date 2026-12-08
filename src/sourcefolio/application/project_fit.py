@@ -73,15 +73,23 @@ class Project:
     description: str
     profile: str = ""
     repo_path: str = ""
+    collections: tuple[str, ...] = ()
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> Project:
+        raw_collections = payload.get("collections")
+        collections: tuple[str, ...] = ()
+        if isinstance(raw_collections, list):
+            collections = tuple(
+                name.strip() for name in raw_collections if isinstance(name, str) and name.strip()
+            )
         return cls(
             id=_as_str(payload.get("id")),
             name=_as_str(payload.get("name")),
             description=_as_str(payload.get("description")),
             profile=_as_str(payload.get("profile")),
             repo_path=_as_str(payload.get("repo_path")),
+            collections=collections,
         )
 
 

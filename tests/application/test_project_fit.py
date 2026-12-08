@@ -738,3 +738,26 @@ def test_project_fit_batch_falls_back_when_object_is_missing(tmp_path: Path) -> 
     assert client.calls == 2
     assert report.processed == 2
     assert report.failed == 0
+
+
+def test_parse_projects_legacy_format_without_collections() -> None:
+    projects = parse_projects({"projects": [{"id": "a", "name": "A", "description": "d"}]})
+
+    assert projects[0].collections == ()
+
+
+def test_parse_projects_reads_collections() -> None:
+    projects = parse_projects(
+        {
+            "projects": [
+                {
+                    "id": "a",
+                    "name": "A",
+                    "description": "d",
+                    "collections": ["Нейронки", "  ", 7, "Идеи"],
+                }
+            ]
+        }
+    )
+
+    assert projects[0].collections == ("Нейронки", "Идеи")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -131,6 +131,7 @@ class LexicalSearchIndex:
         collection: str | None = None,
         kind: SourceKind | None = None,
         status: CaptureStatus | None = None,
+        project_filter: Callable[[str], bool] | None = None,
     ) -> tuple[SearchResult, ...]:
         if limit < 1:
             raise ValueError("search limit must be at least 1")
@@ -148,6 +149,8 @@ class LexicalSearchIndex:
             if collection_fold is not None and collection_fold not in {
                 item.casefold() for item in document.collections
             }:
+                continue
+            if project_filter is not None and not project_filter(document.source_id):
                 continue
             content = document.content.casefold()
             title = document.title.casefold()

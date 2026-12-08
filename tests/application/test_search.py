@@ -120,3 +120,19 @@ def test_search_respects_status_and_bounded_artifact_reads(tmp_path: Path) -> No
         index.search(" ")
     with pytest.raises(ValueError):
         index.search("needle", limit=0)
+
+
+def test_search_project_filter_narrows_results(tmp_path: Path) -> None:
+    add_packet(tmp_path, "1", "Нейронный старт", "Нейронки", "агенты и репозитории")
+    add_packet(tmp_path, "2", "Нейронный фильм", "Фильмы", "нейронки в кино")
+    index = build_index(tmp_path)
+
+    all_results = index.search("нейронки")
+    assert len(all_results) == 2
+    allowed = {str(result.source_id) for result in all_results[:1]}
+    filtered = index.search("нейронки", project_filter=lambda source_id: source_id in allowed)
+    assert len(filtered) == 1
+    assert str(filtered[0].source_id) in allowed
+
+    none_matched = index.search("нейронки", project_filter=lambda source_id: False)
+    assert none_matched == ()
