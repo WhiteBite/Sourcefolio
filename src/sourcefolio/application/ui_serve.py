@@ -114,12 +114,34 @@ class _Context:
         self._document_gzip: bytes | None = None
         self._document_gzip_stamp: object = _UNSET
         self._last_refresh: float | None = None
+        self._rebuild_active = False
+        self._last_rebuild_start = 0.0
+        self._refresh_active = False
         self._throttle_lock = threading.Lock()
         self.render_lock = threading.Lock()
         self.note_lock = threading.Lock()
         self.decision_lock = threading.Lock()
         self.search_lock = threading.Lock()
         self.outcome_lock = threading.Lock()
+
+    def refresh_packets_async(self) -> None:
+        with self._throttle_lock:
+            now = self._clock()
+            last = self._last_refresh
+            if last is not None and now - last < self._min_refresh_interval:
+                return
+            if self._refresh_active:
+                return
+            self._last_refresh = now
+            self._refresh_active = True
+
+        def run() -> None:
+            try:
+                self.refresh_packets(force=True)
+            finally:
+                self._refresh_active = False
+
+        threading.Thread(target=run, daemon=True).start()
 
     def refresh_packets(self, *, force: bool = False) -> None:
         repository = self.packets_repository
@@ -145,26 +167,87 @@ class _Context:
             self.packets = dict(packets)
             self.media_types = media_types
 
+    def _stamp_snapshot(self) -> tuple[object, tuple[tuple[str, object], ...]]:
+        return (
+            self._stamp(),
+            tuple(
+                sorted((source_id, packet.capture_id) for source_id, packet in self.packets.items())
+            ),
+        )
+
+    def _rebuild_document(self) -> None:
+        try:
+            with self.render_lock:
+                packets = list(self.packets.values())
+                stamp = self._stamp_snapshot()
+            rendered = self.projection.render(packets).content.encode()
+            compressed = gzip.compress(rendered, compresslevel=6)
+            with self.render_lock:
+                self._document = rendered
+                self._document_stamp = stamp
+                self._document_gzip = compressed
+                self._document_gzip_stamp = stamp
+        finally:
+            with self.render_lock:
+                self._rebuild_active = False
+
+    def _ensure_async_rebuild(self) -> None:
+        with self.render_lock:
+            stamp = self._stamp_snapshot()
+            fresh = self._document is not None and stamp == self._document_stamp
+            if fresh or self._rebuild_active:
+                return
+            now = self._clock()
+            if self._document is not None and now - self._last_rebuild_start < 15.0:
+                return
+            self._rebuild_active = True
+            self._last_rebuild_start = now
+        threading.Thread(target=self._rebuild_document, daemon=True).start()
+
     def document(self) -> bytes:
         with self.render_lock:
-            stamp = (
-                self._stamp(),
-                tuple(
-                    sorted(
-                        (source_id, packet.capture_id) for source_id, packet in self.packets.items()
-                    )
-                ),
-            )
-            if self._document is None or stamp != self._document_stamp:
-                document = self.projection.render(self.packets.values())
-                self._document = document.content.encode()
-                self._document_stamp = stamp
-                self._document_gzip = None
+            stamp = self._stamp_snapshot()
+            needs = self._document is None or stamp != self._document_stamp
+        if needs:
+            self._rebuild_document()
+        with self.render_lock:
+            document = self._document
+        if document is None:
+            raise RuntimeError("document render failed")
+        return document
+
+    def stale_document(self) -> bytes | None:
+        self._ensure_async_rebuild()
+        with self.render_lock:
             return self._document
 
+    def stale_gzip_document(self) -> bytes | None:
+        self._ensure_async_rebuild()
+        with self.render_lock:
+            return self._document_gzip
+
+    def start_warmup(self) -> None:
+        def warm() -> None:
+            self._ensure_async_rebuild()
+            builder = self.search_builder
+            if builder is None:
+                return
+            try:
+                with self.search_lock:
+                    if self._search_index is not None:
+                        return
+                    index = builder.build()
+                    self._search_index = index
+                    self._search_index_stamp = self._stamp_snapshot()
+            except Exception:
+                return
+
+        threading.Thread(target=warm, daemon=True).start()
+
     def document_etag(self) -> str:
-        self.document()
-        return f'"{hashlib.sha256(repr(self._document_stamp).encode("utf-8")).hexdigest()[:32]}"'
+        with self.render_lock:
+            stamp = self._document_stamp
+        return f'"{hashlib.sha256(repr(stamp).encode("utf-8")).hexdigest()[:32]}"'
 
     def gzip_document(self) -> bytes:
         body = self.document()
@@ -196,6 +279,20 @@ def _parse_range(header: str | None, size: int) -> tuple[int, int, bool] | None:
     return (start, min(end, size - 1), True)
 
 
+_LOADING_PAGE = """<!doctype html><meta charset="utf-8">
+<meta http-equiv="refresh" content="3">
+<title>Собираем архив…</title>
+<body style="margin:0;background:#131622;color:#f1f3f9;font-family:system-ui,sans-serif;
+display:grid;place-items:center;min-height:100vh">
+<div style="text-align:center">
+<h1 style="font-size:20px;font-weight:600">Собираем
+архив…</h1>
+<p style="color:#8b91a5;font-size:14px">Первая сборка после изменений
+занимает до полминуты.<br>Страница обновится сама.</p>
+</div>
+"""
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -216,7 +313,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
-            self._context.refresh_packets()
+            self._context.refresh_packets_async()
             self._send_document()
             return
         if path == "/api/registry":
@@ -873,6 +970,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send_document(self) -> None:
         context = self._context
+        accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
+        body = context.stale_gzip_document() if accepts_gzip else context.stale_document()
+        if body is None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            loading = _LOADING_PAGE.encode()
+            self.send_header("Content-Length", str(len(loading)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(loading)
+            return
         etag = context.document_etag()
         if (self.headers.get("If-None-Match") or "").strip() == etag:
             self.send_response(HTTPStatus.NOT_MODIFIED)
@@ -880,8 +988,6 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             return
-        accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
-        body = context.gzip_document() if accepts_gzip else context.document()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -979,7 +1085,7 @@ class UiHttpServer:
             stamp=stamp,
         )
         self._server = _UiHttpServer((host, port), self._context)
-        self._context.gzip_document()
+        self._context.start_warmup()
 
     @property
     def address(self) -> tuple[str, int]:
