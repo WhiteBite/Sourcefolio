@@ -26,7 +26,7 @@ from sourcefolio.application.registry_queue import (
     QueueCandidate,
     RegistryQueueBuilder,
 )
-from sourcefolio.application.search import SearchIndexBuilder, SearchResult
+from sourcefolio.application.search import LexicalSearchIndex, SearchIndexBuilder, SearchResult
 from sourcefolio.application.ui_view import (
     AspectReaderLike,
     ClassificationReaderLike,
@@ -103,6 +103,8 @@ class _Context:
         self._stamp = stamp or (lambda: None)
         self._document: bytes | None = None
         self._document_stamp: object = _UNSET
+        self._search_index: LexicalSearchIndex | None = None
+        self._search_index_stamp: object = _UNSET
         self._document_gzip: bytes | None = None
         self._document_gzip_stamp: object = _UNSET
         self._last_refresh: float | None = None
@@ -453,7 +455,20 @@ class _Handler(BaseHTTPRequestHandler):
         started = time.perf_counter()
         try:
             with self._context.search_lock:
-                index = builder.build()
+                stamp = (
+                    self._context._stamp(),
+                    tuple(
+                        sorted(
+                            (source_id, packet.capture_id)
+                            for source_id, packet in self._context.packets.items()
+                        )
+                    ),
+                )
+                index = self._context._search_index
+                if index is None or stamp != self._context._search_index_stamp:
+                    index = builder.build()
+                    self._context._search_index = index
+                    self._context._search_index_stamp = stamp
                 results = index.search(
                     query,
                     limit=limit,

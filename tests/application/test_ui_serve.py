@@ -216,6 +216,57 @@ def test_search_endpoint_returns_ranked_results_and_logs_query(
     assert entries[0]["filters"] == {"limit": 5}
 
 
+def test_search_index_is_built_once_until_stamp_changes(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    derived = tmp_path / "derived"
+    vault = tmp_path / "vault"
+    packet = _add_packet(archive)
+    source_id = packet.source_id
+    packets = FileSystemSourcePacketRepository(archive)
+    artifacts = FileSystemArtifactStore(archive)
+    extractions = FileSystemExtractionRepository(derived)
+
+    class CountingBuilder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def build(self):
+            self.calls += 1
+            return SearchIndexBuilder(
+                packets=packets,
+                artifacts=artifacts,
+                extractions=extractions,
+            ).build()
+
+    builder = CountingBuilder()
+    stamp = [1]
+    server = UiHttpServer(
+        projection=_Projection(),
+        artifacts=artifacts,
+        notes=NoteWriter(notes=FileSystemHumanNoteStore(vault / "ideas")),
+        packets={source_id: packet},
+        packets_repository=packets,
+        search_builder=builder,
+        query_log=QueryLog(tmp_path / "control" / "query-log.jsonl"),
+        stamp=lambda: stamp[0],
+        port=0,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        first, _ = _post_json(server.url, "api/search", {"query": "needle", "limit": 5})
+        second, _ = _post_json(server.url, "api/search", {"query": "needle", "limit": 5})
+        assert first == 200 and second == 200
+        assert builder.calls == 1
+        stamp[0] = 2
+        third, _ = _post_json(server.url, "api/search", {"query": "needle", "limit": 5})
+        assert third == 200
+        assert builder.calls == 2
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
 def test_query_event_endpoint_appends_click(
     served_search: tuple[str, QueryLog, str],
 ) -> None:
