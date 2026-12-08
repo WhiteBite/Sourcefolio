@@ -132,6 +132,7 @@ class LexicalSearchIndex:
         kind: SourceKind | None = None,
         status: CaptureStatus | None = None,
         project_filter: Callable[[str], bool] | None = None,
+        aspect_filter: Callable[[str], bool] | None = None,
     ) -> tuple[SearchResult, ...]:
         if limit < 1:
             raise ValueError("search limit must be at least 1")
@@ -151,6 +152,8 @@ class LexicalSearchIndex:
             }:
                 continue
             if project_filter is not None and not project_filter(document.source_id):
+                continue
+            if aspect_filter is not None and not aspect_filter(document.source_id):
                 continue
             content = document.content.casefold()
             title = document.title.casefold()

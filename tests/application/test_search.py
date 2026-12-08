@@ -136,3 +136,41 @@ def test_search_project_filter_narrows_results(tmp_path: Path) -> None:
 
     none_matched = index.search("нейронки", project_filter=lambda source_id: False)
     assert none_matched == ()
+
+
+def test_search_aspect_filter_narrows_results(tmp_path: Path) -> None:
+    add_packet(tmp_path, "1", "Нейронный старт", "Нейронки", "агенты и репозитории")
+    add_packet(tmp_path, "2", "Нейронный фильм", "Фильмы", "нейронки в кино")
+    index = build_index(tmp_path)
+
+    all_results = index.search("нейронки")
+    allowed = {str(all_results[0].source_id)}
+    filtered = index.search("нейронки", aspect_filter=lambda source_id: source_id in allowed)
+
+    assert len(filtered) == 1
+    assert str(filtered[0].source_id) in allowed
+    assert index.search("нейронки", aspect_filter=lambda source_id: False) == ()
+
+
+def test_search_project_and_aspect_filters_intersect(tmp_path: Path) -> None:
+    add_packet(tmp_path, "1", "Нейронный старт", "Нейронки", "агенты и репозитории")
+    add_packet(tmp_path, "2", "Нейронный фильм", "Фильмы", "нейронки в кино")
+    index = build_index(tmp_path)
+
+    all_results = index.search("нейронки")
+    first = str(all_results[0].source_id)
+    second = str(all_results[1].source_id)
+    filtered = index.search(
+        "нейронки",
+        project_filter=lambda source_id: source_id == first,
+        aspect_filter=lambda source_id: source_id == second,
+    )
+
+    assert filtered == ()
+    both = index.search(
+        "нейронки",
+        project_filter=lambda source_id: source_id == first,
+        aspect_filter=lambda source_id: source_id == first,
+    )
+    assert len(both) == 1
+    assert str(both[0].source_id) == first

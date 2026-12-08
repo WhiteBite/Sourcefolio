@@ -21,6 +21,8 @@ from sourcefolio.adapters.filesystem.llm_cache import FileSystemLlmCache
 from sourcefolio.adapters.filesystem.projections import FileSystemProjectionStore
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.ask import AskRunner
+from sourcefolio.application.aspect_classification import AspectReader
+from sourcefolio.application.aspect_fit import AspectAssignment, AspectFitIndexEntry
 from sourcefolio.application.classification import ClassificationReader
 from sourcefolio.application.commands import ArchiveCaptureCommand, ArtifactPayload
 from sourcefolio.application.evidence_pack import EvidencePackBuilder
@@ -313,6 +315,23 @@ def _real_reader(packet: SourcePacket) -> ClassificationReader:
     )
 
 
+def _aspect_reader(packet: SourcePacket) -> AspectReader:
+    return AspectReader(
+        entries={
+            packet.source_id: AspectFitIndexEntry(
+                source_id=packet.source_id,
+                capture_id=packet.capture_id,
+                url="https://www.tiktok.com/@x/video/search-1",
+                title="Needle title",
+                aspects=(AspectAssignment(tag="ui-effects", confidence="high"),),
+                summary="",
+                aspects_key="test-key",
+                updated_at=NOW.isoformat(),
+            )
+        }
+    )
+
+
 @pytest.fixture()
 def served_classified(tmp_path: Path) -> Iterator[tuple[str, QueryLog, str, Path]]:
     archive = tmp_path / "archive"
@@ -344,6 +363,8 @@ def served_classified(tmp_path: Path) -> Iterator[tuple[str, QueryLog, str, Path
         query_log=query_log,
         classification=_real_reader(packet),
         projects={"alpha": "Alpha Project", "beta": "Beta Project"},
+        aspect_reader=_aspect_reader(packet),
+        aspect_tags=("ui-effects", "llm-feature"),
         outcome_store=FileSystemHumanNoteStore(outcomes),
         port=0,
     )
@@ -422,6 +443,102 @@ def test_search_project_filter_rejects_blank_project(
 
     assert status == 400
     assert payload == {"error": "invalid project"}
+
+
+def test_search_aspect_filter_keeps_matching_source(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, query_log, source_id, _ = served_classified
+
+    status, payload = _post_json(
+        url, "api/search", {"query": "needle", "limit": 5, "aspect": "ui-effects"}
+    )
+
+    assert status == 200
+    assert payload["count"] == 1
+    results = payload["results"]
+    assert isinstance(results, list)
+    first = results[0]
+    assert isinstance(first, dict)
+    assert first["source_id"] == source_id
+    entries = query_log.read_entries()
+    assert len(entries) == 1
+    assert entries[0]["filters"] == {"limit": 5, "aspect": "ui-effects"}
+
+
+def test_search_aspect_filter_drops_unmatched_sources(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, _, _ = served_classified
+
+    status, payload = _post_json(url, "api/search", {"query": "needle", "aspect": "llm-feature"})
+
+    assert status == 200
+    assert payload["count"] == 0
+    assert payload["results"] == []
+
+
+def test_search_project_and_aspect_filters_intersect(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, source_id, _ = served_classified
+
+    status, payload = _post_json(
+        url,
+        "api/search",
+        {"query": "needle", "project": "alpha", "aspect": "ui-effects"},
+    )
+
+    assert status == 200
+    assert payload["count"] == 1
+    results = payload["results"]
+    assert isinstance(results, list)
+    first = results[0]
+    assert isinstance(first, dict)
+    assert first["source_id"] == source_id
+
+    empty_status, empty = _post_json(
+        url,
+        "api/search",
+        {"query": "needle", "project": "beta", "aspect": "ui-effects"},
+    )
+    assert empty_status == 200
+    assert empty["count"] == 0
+
+
+def test_search_aspect_filter_rejects_unknown_aspect(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, query_log, _, _ = served_classified
+
+    status, payload = _post_json(url, "api/search", {"query": "needle", "aspect": "bogus"})
+
+    assert status == 400
+    assert payload == {"error": "unknown aspect"}
+    assert query_log.read_entries() == ()
+
+
+def test_search_aspect_filter_requires_reader(
+    served_search: tuple[str, QueryLog, str],
+) -> None:
+    url, query_log, _ = served_search
+
+    status, payload = _post_json(url, "api/search", {"query": "needle", "aspect": "ui-effects"})
+
+    assert status == 400
+    assert payload == {"error": "aspect filter is not configured"}
+    assert query_log.read_entries() == ()
+
+
+def test_search_aspect_filter_rejects_blank_aspect(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, _, _ = served_classified
+
+    status, payload = _post_json(url, "api/search", {"query": "needle", "aspect": "  "})
+
+    assert status == 400
+    assert payload == {"error": "invalid aspect"}
 
 
 def test_outcome_endpoint_creates_note_once(

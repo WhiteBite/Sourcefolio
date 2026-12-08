@@ -4,8 +4,9 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
+from sourcefolio.application.extraction_ports import ExtractionRepository
 from sourcefolio.application.saved_index import saved_comments, saved_index, saved_str
-from sourcefolio.domain.source import SourcePacket
+from sourcefolio.domain.source import CaptureId, SourcePacket
 
 _MAX_COMMENTS = 10
 
@@ -52,12 +53,24 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
 
 def build_source_prompt(packet: SourcePacket) -> str:
+    return item_prompt(packet)
+
+
+def item_prompt(
+    packet: SourcePacket,
+    ocr_text: str = "",
+    note_text: str = "",
+    extra_block: str = "",
+) -> str:
     saved = saved_index(packet)
     lines = [
         f"URL: {packet.source.canonical_url or 'unknown'}",
         f"Author: {saved_str(saved, 'author') or 'unknown'}",
         f"Description: {saved_str(saved, 'desc') or ''}",
     ]
+    if note_text:
+        lines.append("Structured note (agent inference from the same item):")
+        lines.append(note_text)
     comments = saved_comments(saved)
     if comments:
         lines.append("Comments:")
@@ -65,7 +78,34 @@ def build_source_prompt(packet: SourcePacket) -> str:
             text = saved_str(comment, "text")
             if text:
                 lines.append(f"- {text}")
+    if ocr_text:
+        lines.append("OCR:")
+        lines.append(ocr_text)
+    if extra_block:
+        lines.append(extra_block)
     return "\n".join(lines)
+
+
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def ocr_prompt_text(
+    extractions: ExtractionRepository | None,
+    capture_id: CaptureId,
+    max_ocr_kb: int,
+) -> str:
+    if extractions is None:
+        return ""
+    parts: list[str] = []
+    for record in extractions.iter_for_capture(capture_id):
+        text = record.text.strip()
+        if text:
+            parts.append(text)
+    return truncate_utf8("\n".join(parts), max_ocr_kb * 1024)
 
 
 BATCH_PROMPT_SUFFIX = (

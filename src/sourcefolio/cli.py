@@ -23,6 +23,7 @@ from sourcefolio.adapters.doctor_probe import (
 )
 from sourcefolio.adapters.filesystem import (
     FileSystemArtifactStore,
+    FileSystemAspectFitIndex,
     FileSystemHumanNoteStore,
     FileSystemProjectFitIndex,
     FileSystemRegistryRouteStore,
@@ -59,6 +60,13 @@ from sourcefolio.adapters.tiktok.slides_images import (
 from sourcefolio.adapters.tiktok.yt_dlp import YtDlpConfig, YtDlpTikTokAdapter
 from sourcefolio.application.archive_capture import ArchiveCapture
 from sourcefolio.application.ask import AskQuery, AskRunner, ask_to_dict, render_ask_note
+from sourcefolio.application.aspect_classification import AspectReader
+from sourcefolio.application.aspect_fit import (
+    ASPECT_TAGS,
+    AspectFitQuery,
+    AspectFitRunner,
+)
+from sourcefolio.application.aspect_fit import parse_index as parse_aspect_index
 from sourcefolio.application.audit import ArchiveAudit
 from sourcefolio.application.candidate_notes import (
     CandidateDecisionReader,
@@ -329,6 +337,10 @@ def _build_classification_reader(
         projects,
         source_collections=source_collections,
     )
+
+
+def _build_aspect_reader(derived_root: Path) -> AspectReader:
+    return AspectReader(parse_aspect_index(FileSystemAspectFitIndex(derived_root).load()))
 
 
 def _with_profiles(projects: tuple[Project, ...], profiles_root: Path) -> tuple[Project, ...]:
@@ -1284,6 +1296,7 @@ def _ui_data_stamp(vault_root: Path, derived_root: Path) -> Callable[[], object]
             _newest_mtime(derived_root / "item-notes", "*/*.json"),
             _newest_mtime(derived_root / "registry", "latest.json"),
             _newest_mtime(derived_root / "project-fit", "index.json"),
+            _newest_mtime(derived_root / "aspect-fit", "index.json"),
         )
 
     return stamp
@@ -1315,6 +1328,7 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         },
     )
     project_names = {project.id: project.name for project in serve_projects}
+    aspect_reader = _build_aspect_reader(derived_root)
     projection = UiViewProjection(
         packets=packets_repository,
         artifacts=artifacts,
@@ -1327,6 +1341,8 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         registry=builder,
         classification=classification,
         projects=project_names,
+        aspect_reader=aspect_reader,
+        aspect_tags=ASPECT_TAGS,
     )
     max_text_bytes = int(getattr(args, "max_text_kb", 1024)) * 1024
     search_builder = SearchIndexBuilder(
@@ -1371,6 +1387,8 @@ def _build_serve_server(args: argparse.Namespace) -> UiHttpServer:
         ),
         classification=classification,
         projects=project_names,
+        aspect_reader=aspect_reader,
+        aspect_tags=ASPECT_TAGS,
         outcome_store=FileSystemHumanNoteStore(vault_root / "outcomes"),
         host=args.host,
         port=args.port,
@@ -1993,6 +2011,80 @@ def _project_fit(args: argparse.Namespace) -> int:
     return 1 if report.failed else 0
 
 
+def _aspect_fit(args: argparse.Namespace) -> int:
+    config = resolve_llm_config(
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
+    archive_root = Path(args.archive_dir).resolve()
+    derived_root = Path(args.derived_dir).resolve()
+    collections = tuple(args.collection or ())
+    if not collections:
+        print(
+            "no --collection given: scanning the latest capture of every source; this can be large",
+            file=sys.stderr,
+        )
+    report = AspectFitRunner(
+        packets=FileSystemSourcePacketRepository(archive_root),
+        client=OpenAIChatClient(
+            OpenAIChatConfig(
+                base_url=config.base_url,
+                api_key=config.api_key,
+                model=config.model,
+                max_tokens=getattr(args, "max_tokens", None),
+            )
+        ),
+        cache=FileSystemLlmCache(derived_root, namespace=AspectFitRunner.CACHE_NAMESPACE),
+        index=FileSystemAspectFitIndex(derived_root),
+        model=config.model,
+        extractions=FileSystemExtractionRepository(derived_root),
+        notes=FileSystemItemNoteStore(derived_root),
+        progress=_project_fit_progress,
+    ).run(
+        AspectFitQuery(
+            collections=collections,
+            limit=args.limit,
+            refresh=args.refresh,
+            dry_run=args.dry_run,
+            max_ocr_kb=args.max_ocr_kb,
+            concurrency=args.concurrency,
+            batch_size=int(getattr(args, "batch_size", 1) or 1),
+        )
+    )
+    if report.dry_run:
+        print(f"dry-run: {report.items_scanned} item(s) planned", file=sys.stderr)
+        for position, (system_prompt, user_prompt) in enumerate(report.previews, start=1):
+            print(f"--- preview {position} system ---", file=sys.stderr)
+            print(system_prompt, file=sys.stderr)
+            print(f"--- preview {position} user ---", file=sys.stderr)
+            print(user_prompt, file=sys.stderr)
+    output = {
+        "collections": list(report.collections),
+        "all_collections": report.all_collections,
+        "model": report.model,
+        "items_scanned": report.items_scanned,
+        "processed": report.processed,
+        "skipped_cached": report.skipped_cached,
+        "failed": report.failed,
+        "untagged": report.untagged,
+        "per_aspect": dict(report.per_aspect),
+        "dry_run": report.dry_run,
+        "index_path": str(derived_root / "aspect-fit" / "index.json"),
+        "results": [
+            {
+                "source_id": item.source_id,
+                "capture_id": item.capture_id,
+                "status": item.status,
+                "error": item.error,
+            }
+            for item in report.results
+        ],
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 1 if report.failed else 0
+
+
 def _registry_extract(args: argparse.Namespace) -> int:
     projects = _load_projects(Path(args.projects))
     if args.profiles:
@@ -2503,6 +2595,15 @@ def _search(args: argparse.Namespace) -> int:
         )
         allowed = reader.source_ids_for_project(args.project, min_fit=args.min_fit)
         project_filter = allowed.__contains__
+    aspect_filter = None
+    aspect_allowed: frozenset[str] | None = None
+    if args.aspect:
+        aspect_reader = _build_aspect_reader(Path(args.derived_dir).resolve())
+        aspect_allowed = aspect_reader.source_ids_for_aspect(
+            args.aspect,
+            min_confidence=args.min_confidence,
+        )
+        aspect_filter = aspect_allowed.__contains__
     results = index.search(
         args.query,
         limit=args.limit,
@@ -2510,6 +2611,7 @@ def _search(args: argparse.Namespace) -> int:
         kind=SourceKind(args.kind) if args.kind else None,
         status=CaptureStatus(args.status) if args.status else None,
         project_filter=project_filter,
+        aspect_filter=aspect_filter,
     )
     output = {
         "query": args.query,
@@ -2534,6 +2636,9 @@ def _search(args: argparse.Namespace) -> int:
     if args.project:
         output["project"] = args.project
         output["project_sources"] = len(allowed)
+    if args.aspect:
+        output["aspect"] = args.aspect
+        output["aspect_sources"] = len(aspect_allowed or frozenset())
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
@@ -2550,6 +2655,18 @@ def _classify_coverage(args: argparse.Namespace) -> int:
     coverage = reader.coverage(sorted(latest))
     output = asdict(coverage)
     output["projects_file"] = str(Path(args.projects))
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _aspect_coverage(args: argparse.Namespace) -> int:
+    archive_root = Path(args.archive_dir).resolve()
+    packets_repository = FileSystemSourcePacketRepository(archive_root)
+    reader = _build_aspect_reader(Path(args.derived_dir).resolve())
+    latest = latest_capture_per_source(packets_repository.iter_packets())
+    coverage = reader.coverage(sorted(latest))
+    output = asdict(coverage)
+    output["index_path"] = str(Path(args.derived_dir).resolve() / "aspect-fit" / "index.json")
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
@@ -3411,6 +3528,34 @@ def _build_parser() -> argparse.ArgumentParser:
     project_fit.add_argument("--model")
     project_fit.set_defaults(handler=_project_fit)
 
+    aspect_fit = subcommands.add_parser(
+        "aspect-fit",
+        help="classify saved items into controlled thematic aspects",
+    )
+    aspect_fit.add_argument(
+        "--collection",
+        action="append",
+        help="collection name; repeat to scan several; omit to scan every source",
+    )
+    aspect_fit.add_argument("--archive-dir", default="data/archive")
+    aspect_fit.add_argument("--derived-dir", default="data/derived")
+    aspect_fit.add_argument("--limit", type=int, help="process at most N captures")
+    aspect_fit.add_argument("--concurrency", type=int, default=1)
+    aspect_fit.add_argument("--batch-size", type=int, default=1)
+    aspect_fit.add_argument("--max-tokens", type=int)
+    aspect_fit.add_argument(
+        "--max-ocr-kb",
+        type=int,
+        default=20,
+        help="cap concatenated OCR text per item in KB",
+    )
+    aspect_fit.add_argument("--refresh", action="store_true", help="ignore the cache and re-query")
+    aspect_fit.add_argument("--dry-run", action="store_true", help="report without writing")
+    aspect_fit.add_argument("--base-url")
+    aspect_fit.add_argument("--api-key")
+    aspect_fit.add_argument("--model")
+    aspect_fit.set_defaults(handler=_aspect_fit)
+
     registry_extract = subcommands.add_parser(
         "registry-extract",
         help="extract anchored candidate mentions from saved items for each project",
@@ -3640,6 +3785,17 @@ def _build_parser() -> argparse.ArgumentParser:
         default="low",
         help="minimum project fit when --project is used",
     )
+    search.add_argument(
+        "--aspect",
+        choices=ASPECT_TAGS,
+        help="filter results to sources classified with this thematic aspect",
+    )
+    search.add_argument(
+        "--min-confidence",
+        choices=("high", "medium", "low"),
+        default="low",
+        help="minimum aspect confidence when --aspect is used",
+    )
     search.add_argument("--projects", default="data/projects.json")
     search.set_defaults(handler=_search)
 
@@ -3651,6 +3807,14 @@ def _build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--derived-dir", default="data/derived")
     classify.add_argument("--projects", default="data/projects.json")
     classify.set_defaults(handler=_classify_coverage)
+
+    aspect_coverage = subcommands.add_parser(
+        "aspect-coverage",
+        help="report thematic aspect classification coverage across latest captures; read-only",
+    )
+    aspect_coverage.add_argument("--archive-dir", default="data/archive")
+    aspect_coverage.add_argument("--derived-dir", default="data/derived")
+    aspect_coverage.set_defaults(handler=_aspect_coverage)
 
     evaluate = subcommands.add_parser(
         "search-evaluate",

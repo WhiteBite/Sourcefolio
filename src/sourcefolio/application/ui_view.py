@@ -76,6 +76,28 @@ class ClassificationReaderLike(Protocol):
     ) -> frozenset[str]: ...
 
 
+class AspectHitLike(Protocol):
+    @property
+    def tag(self) -> str: ...
+
+    @property
+    def confidence(self) -> str: ...
+
+
+class SourceAspectsLike(Protocol):
+    @property
+    def source_id(self) -> str: ...
+
+    @property
+    def hits(self) -> tuple[AspectHitLike, ...]: ...
+
+
+class AspectReaderLike(Protocol):
+    def for_source(self, source_id: str) -> SourceAspectsLike: ...
+
+    def source_ids_for_aspect(self, tag: str, *, min_confidence: str = "low") -> frozenset[str]: ...
+
+
 def _artifact_view(
     artifact: ArtifactRef, artifacts: ArtifactLocator, uri_prefix: str = ""
 ) -> dict[str, object]:
@@ -305,6 +327,8 @@ class UiViewProjection:
         visual_notes: VisualNoteStore | None = None,
         classification: ClassificationReaderLike | None = None,
         projects: Mapping[str, str] | None = None,
+        aspect_reader: AspectReaderLike | None = None,
+        aspect_tags: tuple[str, ...] = (),
     ) -> None:
         if limit is not None and limit < 1:
             raise ValueError("limit must be at least 1")
@@ -321,6 +345,8 @@ class UiViewProjection:
         self._visual_notes = visual_notes
         self._classification = classification
         self._projects = dict(projects) if projects is not None else {}
+        self._aspect_reader = aspect_reader
+        self._aspect_tags = aspect_tags
 
     def _project_matches_view(self, source_id: str) -> list[dict[str, object]]:
         if self._classification is None:
@@ -338,6 +364,14 @@ class UiViewProjection:
                 }
             )
         return matches
+
+    def _aspect_hits_view(self, source_id: str) -> list[dict[str, object]]:
+        if self._aspect_reader is None:
+            return []
+        return [
+            {"tag": hit.tag, "confidence": hit.confidence}
+            for hit in self._aspect_reader.for_source(source_id).hits
+        ]
 
     def rebuild(self) -> int:
         payload = self._build_payload()
@@ -478,6 +512,8 @@ class UiViewProjection:
             )
             if self._classification is not None:
                 item["projects"] = self._project_matches_view(packet.source_id)
+            if self._aspect_reader is not None:
+                item["aspects"] = self._aspect_hits_view(packet.source_id)
             items.append(item)
             status_counts[packet.status.value] += 1
             for collection in packet.collections:
@@ -509,6 +545,8 @@ class UiViewProjection:
                 {"project_id": project_id, "name": name}
                 for project_id, name in sorted(self._projects.items())
             ]
+        if self._aspect_reader is not None:
+            payload["aspects"] = [{"tag": tag} for tag in self._aspect_tags]
         return payload
 
 
@@ -720,6 +758,15 @@ main.wrap[hidden] { display: none; }
 .pfit.low { color: var(--text-muted); border-color: var(--border-strong); }
 .pbadges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 .pbadges .pfit { cursor: default; }
+.abadges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
+.afit {
+  font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  border: 1px dashed var(--partial); background: var(--surface);
+  color: var(--partial); cursor: default;
+}
+.afit.high { color: var(--complete); border-color: var(--complete); }
+.afit.medium { color: var(--partial); border-color: var(--partial); }
+.afit.low { color: var(--text-faint); border-color: var(--border-strong); }
 .orow { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; margin-top: 8px; }
 .ostar {
   border: none; background: none; padding: 1px 3px; line-height: 1;
@@ -1117,6 +1164,9 @@ main.wrap[hidden] { display: none; }
     <label id="f-project-wrap" hidden>Проект
       <select id="f-project"><option value="">Любые</option></select>
     </label>
+    <label id="f-aspect-wrap" hidden>Аспект
+      <select id="f-aspect"><option value="">Любые</option></select>
+    </label>
     <label>Сортировка
       <select id="f-sort">
         <option value="post-desc">сначала свежие посты</option>
@@ -1170,6 +1220,9 @@ main.wrap[hidden] { display: none; }
       </label>
       <label id="s-project-wrap" hidden>Проект
         <select id="s-project"><option value="">Любые</option></select>
+      </label>
+      <label id="s-aspect-wrap" hidden>Аспект
+        <select id="s-aspect"><option value="">Любые</option></select>
       </label>
       <span class="result-count" id="s-count"></span>
     </div>
@@ -1247,6 +1300,10 @@ main.wrap[hidden] { display: none; }
   var fProjectWrap = document.getElementById('f-project-wrap');
   var sProject = document.getElementById('s-project');
   var sProjectWrap = document.getElementById('s-project-wrap');
+  var fAspect = document.getElementById('f-aspect');
+  var fAspectWrap = document.getElementById('f-aspect-wrap');
+  var sAspect = document.getElementById('s-aspect');
+  var sAspectWrap = document.getElementById('s-aspect-wrap');
 
   var KIND_LABELS = {
     video: 'видео', slideshow: 'слайдшоу', web_page: 'страница',
@@ -1262,6 +1319,12 @@ main.wrap[hidden] { display: none; }
     repository: 'репозиторий', topic: 'тема', other: 'прочее'
   };
   var FIT_LABELS = { high: 'высокий', medium: 'средний', low: 'низкий' };
+  var ASPECT_LABELS = {
+    'ui-effects': 'эффекты', 'llm-feature': 'LLM', 'dev-tool': 'dev-инструмент',
+    'product-growth': 'рост', 'ux-design': 'UX', 'social-feature': 'соцфичи',
+    'video-production': 'продакшн', 'media-rec': 'медиа', 'meme': 'мем',
+    'other': 'прочее'
+  };
   var CANDIDATE_STATUS_LABELS = {
     inbox: 'в инбоксе', accepted: 'принят', rejected: 'отклонён', deferred: 'отложен'
   };
@@ -1563,6 +1626,8 @@ main.wrap[hidden] { display: none; }
     }
     var pmatches = itemMatches(item);
     if (pmatches.length) { body.appendChild(projectBadges(pmatches, 3)); }
+    var ahits = itemAspects(item);
+    if (ahits.length) { body.appendChild(aspectBadges(ahits, 3)); }
     if (!item.described) { body.appendChild(el('span', 'nd-badge', 'не описано')); }
     else if (item.needs_media) { body.appendChild(el('span', 'nd-badge', 'нужны медиа')); }
     if (ann.why_saved) { body.appendChild(el('p', 'why', ann.why_saved)); }
@@ -1669,6 +1734,34 @@ main.wrap[hidden] { display: none; }
     });
     if (matches.length > (limit || 3)) {
       row.appendChild(el('span', 'tag more', '+' + (matches.length - (limit || 3))));
+    }
+    return row;
+  }
+
+  function aspectList() { return data.aspects || []; }
+
+  function aspectLabel(tag) { return ASPECT_LABELS[tag] || tag; }
+
+  function itemAspects(item) { return item.aspects || []; }
+
+  function hasAspects() {
+    if (data.aspects) { return true; }
+    for (var i = 0; i < data.items.length; i++) {
+      if (data.items[i].aspects) { return true; }
+    }
+    return false;
+  }
+
+  function aspectBadges(hits, limit) {
+    var row = el('div', 'abadges');
+    hits.slice(0, limit || 3).forEach(function (hit) {
+      var badge = el('span', 'afit ' + hit.confidence, '◇ ' + aspectLabel(hit.tag));
+      badge.title = hit.tag + ' · уверенность: ' + fitLabel(hit.confidence) +
+        ' · agent inference';
+      row.appendChild(badge);
+    });
+    if (hits.length > (limit || 3)) {
+      row.appendChild(el('span', 'tag more', '+' + (hits.length - (limit || 3))));
     }
     return row;
   }
@@ -1830,7 +1923,8 @@ main.wrap[hidden] { display: none; }
       collection: sCollection.value || null,
       kind: sKind.value || null,
       status: sStatus.value || null,
-      project: sProject.value || null
+      project: sProject.value || null,
+      aspect: sAspect.value || null
     };
   }
 
@@ -1869,6 +1963,9 @@ main.wrap[hidden] { display: none; }
     var sourceItem = itemBySourceId(result.source_id);
     if (sourceItem && itemMatches(sourceItem).length) {
       card.appendChild(projectBadges(itemMatches(sourceItem), 3));
+    }
+    if (sourceItem && itemAspects(sourceItem).length) {
+      card.appendChild(aspectBadges(itemAspects(sourceItem), 3));
     }
     if (result.snippet) { card.appendChild(el('p', 'ssnippet', result.snippet)); }
     var actions = el('div', 'sactions');
@@ -2038,7 +2135,7 @@ main.wrap[hidden] { display: none; }
     if (state.view === 'projects') { renderProjects(); }
   }
 
-  function matches(item, term, collection, kind, status, noteStatus, described, project) {
+  function matches(item, term, collection, kind, status, noteStatus, described, project, aspect) {
     if (collection && item.collections.indexOf(collection) === -1) { return false; }
     if (kind && item.kind !== kind) { return false; }
     if (status && item.status !== status) { return false; }
@@ -2047,6 +2144,10 @@ main.wrap[hidden] { display: none; }
     if (project) {
       var hits = itemMatches(item).filter(function (m) { return m.project_id === project; });
       if (!hits.length) { return false; }
+    }
+    if (aspect) {
+      var aspectHits = itemAspects(item).filter(function (hit) { return hit.tag === aspect; });
+      if (!aspectHits.length) { return false; }
     }
     var ann = annotation(item);
     if (noteStatus && ann.status !== noteStatus) { return false; }
@@ -2063,7 +2164,7 @@ main.wrap[hidden] { display: none; }
     var term = q.value.trim().toLowerCase();
     return data.items.filter(function (it) {
       return matches(it, term, fCollection.value, fKind.value, fStatus.value,
-        fNoteStatus.value, fDescribed.value, fProject.value);
+        fNoteStatus.value, fDescribed.value, fProject.value, fAspect.value);
     });
   }
 
@@ -3079,6 +3180,35 @@ main.wrap[hidden] { display: none; }
     sProjectWrap.hidden = false;
   }
 
+  function buildAspectFilters() {
+    var list = aspectList().map(function (entry) { return entry.tag || entry; });
+    if (!list.length) {
+      var seen = {};
+      data.items.forEach(function (item) {
+        itemAspects(item).forEach(function (hit) {
+          if (!seen[hit.tag]) {
+            seen[hit.tag] = true;
+            list.push(hit.tag);
+          }
+        });
+      });
+      list.sort();
+    }
+    if (!list.length) { return; }
+    list.forEach(function (tag) {
+      var fo = document.createElement('option');
+      fo.value = tag;
+      fo.textContent = aspectLabel(tag);
+      fAspect.appendChild(fo);
+      var so = document.createElement('option');
+      so.value = tag;
+      so.textContent = aspectLabel(tag);
+      sAspect.appendChild(so);
+    });
+    fAspectWrap.hidden = false;
+    sAspectWrap.hidden = false;
+  }
+
   function storedView() {
     var stored = null;
     try { stored = localStorage.getItem(VIEW_KEY); } catch (e) { stored = null; }
@@ -3115,6 +3245,7 @@ main.wrap[hidden] { display: none; }
   buildTriage();
   buildProjectOptions();
   buildClassificationFilters();
+  buildAspectFilters();
 
   viewSwitch.addEventListener('click', function (e) {
     var button = e.target.closest('button[data-view]');
@@ -3148,6 +3279,7 @@ main.wrap[hidden] { display: none; }
   fKind.addEventListener('change', function () { render(true); });
   fStatus.addEventListener('change', function () { render(true); });
   fProject.addEventListener('change', function () { render(true); });
+  fAspect.addEventListener('change', function () { render(true); });
   fNoteStatus.addEventListener('change', function () { syncTriage(); render(true); });
   fDescribed.addEventListener('change', function () { render(true); });
   fSort.addEventListener('change', function () {

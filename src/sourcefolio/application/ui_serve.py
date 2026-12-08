@@ -28,6 +28,7 @@ from sourcefolio.application.registry_queue import (
 )
 from sourcefolio.application.search import SearchIndexBuilder, SearchResult
 from sourcefolio.application.ui_view import (
+    AspectReaderLike,
     ClassificationReaderLike,
     UiViewProjection,
     display_title_for,
@@ -70,6 +71,8 @@ class _Context:
         query_log: QueryLog | None = None,
         classification: ClassificationReaderLike | None = None,
         projects: Mapping[str, str] | None = None,
+        aspect_reader: AspectReaderLike | None = None,
+        aspect_tags: tuple[str, ...] = (),
         outcome_store: HumanNoteStore | None = None,
         min_refresh_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
@@ -87,6 +90,8 @@ class _Context:
         self.query_log = query_log
         self.classification = classification
         self.projects = dict(projects) if projects is not None else {}
+        self.aspect_reader = aspect_reader
+        self.aspect_tags = aspect_tags
         self.outcome_store = outcome_store
         self.media_types = {
             artifact.artifact_id: artifact.media_type
@@ -400,6 +405,22 @@ class _Handler(BaseHTTPRequestHandler):
             return _UNSET
         return project
 
+    def _search_aspect(self, payload: dict[str, object]) -> object:
+        raw_aspect = payload.get("aspect")
+        if raw_aspect is None:
+            return None
+        if not isinstance(raw_aspect, str) or not raw_aspect.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid aspect"})
+            return _UNSET
+        aspect = raw_aspect.strip()
+        if self._context.aspect_reader is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "aspect filter is not configured"})
+            return _UNSET
+        if aspect not in self._context.aspect_tags:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown aspect"})
+            return _UNSET
+        return aspect
+
     def _search(self, payload: dict[str, object]) -> None:
         parts = self._query_parts(payload)
         if parts is None:
@@ -408,10 +429,27 @@ class _Handler(BaseHTTPRequestHandler):
         project = self._search_project(payload)
         if project is _UNSET:
             return
+        aspect = self._search_aspect(payload)
+        if aspect is _UNSET:
+            return
         builder = self._context.search_builder
         if builder is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "search not configured"})
             return
+        project_filter = None
+        if isinstance(project, str):
+            filters["project"] = project
+            classification = self._context.classification
+            if classification is not None:
+                project_allowed = classification.source_ids_for_project(project, min_fit="low")
+                project_filter = project_allowed.__contains__
+        aspect_filter = None
+        if isinstance(aspect, str):
+            filters["aspect"] = aspect
+            aspect_reader = self._context.aspect_reader
+            if aspect_reader is not None:
+                aspect_allowed = aspect_reader.source_ids_for_aspect(aspect, min_confidence="low")
+                aspect_filter = aspect_allowed.__contains__
         started = time.perf_counter()
         try:
             with self._context.search_lock:
@@ -422,16 +460,12 @@ class _Handler(BaseHTTPRequestHandler):
                     collection=collection,
                     kind=kind,
                     status=status,
+                    project_filter=project_filter,
+                    aspect_filter=aspect_filter,
                 )
         except ValueError as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
-        if isinstance(project, str):
-            filters["project"] = project
-            classification = self._context.classification
-            if classification is not None:
-                allowed = classification.source_ids_for_project(project, min_fit="low")
-                results = tuple(result for result in results if result.source_id in allowed)
         duration_ms = (time.perf_counter() - started) * 1000
         query_log = self._context.query_log
         if query_log is not None:
@@ -854,6 +888,8 @@ class UiHttpServer:
         query_log: QueryLog | None = None,
         classification: ClassificationReaderLike | None = None,
         projects: Mapping[str, str] | None = None,
+        aspect_reader: AspectReaderLike | None = None,
+        aspect_tags: tuple[str, ...] = (),
         outcome_store: HumanNoteStore | None = None,
         host: str = "127.0.0.1",
         port: int = 8765,
@@ -874,6 +910,8 @@ class UiHttpServer:
             query_log=query_log,
             classification=classification,
             projects=projects,
+            aspect_reader=aspect_reader,
+            aspect_tags=aspect_tags,
             outcome_store=outcome_store,
             min_refresh_interval=min_refresh_interval,
             clock=clock,

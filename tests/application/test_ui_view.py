@@ -106,6 +106,8 @@ def build_projection(
     item_notes: ItemNoteStore | None = None,
     classification: ClassificationReaderLike | None = None,
     projects: dict[str, str] | None = None,
+    aspect_reader: object | None = None,
+    aspect_tags: tuple[str, ...] = (),
 ) -> UiViewProjection:
     return UiViewProjection(
         packets=FileSystemSourcePacketRepository(archive),
@@ -117,6 +119,8 @@ def build_projection(
         registry=registry,
         classification=classification,
         projects=projects,
+        aspect_reader=aspect_reader,
+        aspect_tags=aspect_tags,
     )
 
 
@@ -724,6 +728,50 @@ class _FakeClassificationReader:
         )
 
 
+@dataclass(frozen=True)
+class _FakeAspectHit:
+    tag: str
+    confidence: str
+
+
+@dataclass(frozen=True)
+class _FakeSourceAspects:
+    source_id: str
+    hits: tuple[_FakeAspectHit, ...]
+
+
+class _FakeAspectReader:
+    def __init__(self, mapping: dict[str, tuple[_FakeAspectHit, ...]]) -> None:
+        self._mapping = mapping
+
+    def for_source(self, source_id: str) -> _FakeSourceAspects:
+        return _FakeSourceAspects(source_id, self._mapping.get(source_id, ()))
+
+    def source_ids_for_aspect(self, tag: str, *, min_confidence: str = "low") -> frozenset[str]:
+        return frozenset(
+            source_id
+            for source_id, hits in self._mapping.items()
+            if any(hit.tag == tag for hit in hits)
+        )
+
+
+def aspect_projection(archive: Path, tmp_path: Path, source_id: str) -> UiViewProjection:
+    reader = _FakeAspectReader(
+        {
+            source_id: (
+                _FakeAspectHit(tag="ui-effects", confidence="high"),
+                _FakeAspectHit(tag="ux-design", confidence="medium"),
+            )
+        }
+    )
+    return build_projection(
+        archive,
+        tmp_path,
+        aspect_reader=reader,
+        aspect_tags=("ui-effects", "ux-design", "llm-feature"),
+    )
+
+
 def classified_projection(archive: Path, tmp_path: Path, source_id: str) -> UiViewProjection:
     reader = _FakeClassificationReader(
         {
@@ -779,6 +827,53 @@ def test_ui_view_embeds_project_classification(tmp_path: Path) -> None:
     }
     assert matches[1]["fit"] == "low"
     assert matches[1]["signal"] == "collection"
+
+
+def test_ui_view_embeds_aspect_classification(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_id = add_packet(archive, "1", "Ролик")
+
+    aspect_projection(archive, tmp_path, source_id).rebuild()
+    payload = extract_payload(read_page(tmp_path))
+
+    assert payload["aspects"] == [
+        {"tag": "ui-effects"},
+        {"tag": "ux-design"},
+        {"tag": "llm-feature"},
+    ]
+    assert payload["items"][0]["aspects"] == [
+        {"tag": "ui-effects", "confidence": "high"},
+        {"tag": "ux-design", "confidence": "medium"},
+    ]
+
+
+def test_ui_view_omits_aspects_without_reader(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    add_packet(archive, "1", "Ролик")
+
+    build_projection(archive, tmp_path).rebuild()
+    payload = extract_payload(read_page(tmp_path))
+
+    assert "aspects" not in payload
+    assert "aspects" not in payload["items"][0]
+
+
+def test_ui_view_has_aspect_filter_controls(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    source_id = add_packet(archive, "1", "Ролик")
+
+    aspect_projection(archive, tmp_path, source_id).rebuild()
+    html = read_page(tmp_path)
+
+    assert 'id="f-aspect"' in html
+    assert 'id="s-aspect"' in html
+    assert 'id="f-aspect-wrap"' in html
+    assert 'id="s-aspect-wrap"' in html
+    assert ".abadges" in html
+    assert ".afit.high" in html
+    assert "aspectBadges" in html
+    assert "buildAspectFilters" in html
+    assert "itemAspects" in html
 
 
 def test_ui_view_omits_projects_without_classification(tmp_path: Path) -> None:
