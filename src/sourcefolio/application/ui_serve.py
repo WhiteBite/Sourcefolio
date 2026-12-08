@@ -13,14 +13,20 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
+from urllib.parse import parse_qs, urlparse
 
 from sourcefolio.application.ask import AskQuery, AskRunner, ask_to_dict
 from sourcefolio.application.candidate_notes import CandidateDecisionWriter
 from sourcefolio.application.latest_captures import latest_capture_per_source
 from sourcefolio.application.note import NoteWriter
-from sourcefolio.application.outcomes import OutcomeDraft, OutcomeKind, OutcomeScaffolder
+from sourcefolio.application.outcomes import (
+    OutcomeDraft,
+    OutcomeKind,
+    OutcomeLog,
+    OutcomeScaffolder,
+)
 from sourcefolio.application.ports import ArtifactStore, SourcePacketRepository
-from sourcefolio.application.projection_ports import HumanNoteStore
+from sourcefolio.application.projection_ports import HumanNoteReadWriter
 from sourcefolio.application.query_log import QueryLog
 from sourcefolio.application.registry_queue import (
     QueueCandidate,
@@ -73,7 +79,7 @@ class _Context:
         projects: Mapping[str, str] | None = None,
         aspect_reader: AspectReaderLike | None = None,
         aspect_tags: tuple[str, ...] = (),
-        outcome_store: HumanNoteStore | None = None,
+        outcome_store: HumanNoteReadWriter | None = None,
         min_refresh_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
         stamp: Callable[[], object] | None = None,
@@ -215,6 +221,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/registry":
             self._send_registry()
+            return
+        if path == "/api/outcome-check":
+            self._outcome_check()
             return
         match = _ARTIFACT_PATH.fullmatch(path)
         if match is not None:
@@ -595,6 +604,37 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._send_json(HTTPStatus.OK, {"recorded": True})
 
+    def _outcome_check(self) -> None:
+        store = self._context.outcome_store
+        if store is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "outcomes not configured"})
+            return
+        query = parse_qs(urlparse(self.path).query)
+        source_ids = query.get("source_id", [])
+        source_id = source_ids[0] if source_ids else ""
+        if not source_id.strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "source_id is required"})
+            return
+        with self._context.outcome_lock:
+            records = OutcomeLog(store, "").records()
+        matched = [record for record in records if record.source_id == source_id]
+        matched.sort(key=lambda record: record.date, reverse=True)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "records": [
+                    {
+                        "path": record.path,
+                        "title": record.title,
+                        "date": record.date,
+                        "kind": record.kind,
+                        "rating": record.rating,
+                    }
+                    for record in matched
+                ]
+            },
+        )
+
     def _record_outcome(self, payload: dict[str, object]) -> None:
         store = self._context.outcome_store
         if store is None:
@@ -911,7 +951,7 @@ class UiHttpServer:
         projects: Mapping[str, str] | None = None,
         aspect_reader: AspectReaderLike | None = None,
         aspect_tags: tuple[str, ...] = (),
-        outcome_store: HumanNoteStore | None = None,
+        outcome_store: HumanNoteReadWriter | None = None,
         host: str = "127.0.0.1",
         port: int = 8765,
         min_refresh_interval: float = 2.0,

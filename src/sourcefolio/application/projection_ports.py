@@ -44,3 +44,7 @@ class HumanNoteReader(Protocol):
     def read(self, relative_path: str) -> str | None:
         """Return note content, or None when the note is absent."""
         ...
+
+
+class HumanNoteReadWriter(HumanNoteStore, HumanNoteReader, Protocol):
+    pass

@@ -85,7 +85,7 @@ class OutcomeScaffolder:
 
     @staticmethod
     def path_for(draft: OutcomeDraft) -> str:
-        return f"{draft.date}-{slugify(draft.title)}.md"
+        return f"{draft.date}-{draft.kind}-{slugify(draft.title)}.md"
 
     def scaffold(self, draft: OutcomeDraft) -> bool:
         return self._notes.create_if_absent(self.path_for(draft), self._render(draft))

@@ -43,7 +43,7 @@ def test_scaffold_creates_then_preserves(tmp_path: Path) -> None:
     draft = make_draft()
 
     assert scaffolder.scaffold(draft) is True
-    path = vault / "outcomes" / "2026-11-08-smotret-vlastelin-kolets.md"
+    path = vault / "outcomes" / "2026-11-08-watched-smotret-vlastelin-kolets.md"
     assert path.is_file()
 
     content = path.read_text(encoding="utf-8")
@@ -71,7 +71,7 @@ def test_scaffold_with_decision_link(tmp_path: Path) -> None:
     )
 
     assert scaffolder.scaffold(draft) is True
-    path = vault / "outcomes" / "2026-11-08-smotret-vlastelin-kolets.md"
+    path = vault / "outcomes" / "2026-11-08-validated-smotret-vlastelin-kolets.md"
     content = path.read_text(encoding="utf-8")
     properties = yaml.safe_load(content.split("---", 2)[1])
     assert properties["decision"] == "decisions/2026-11-01-watch-more-films.md"
@@ -85,7 +85,7 @@ def test_scaffold_without_rating_omits_key(tmp_path: Path) -> None:
     draft = make_draft(rating=None)
 
     assert scaffolder.scaffold(draft) is True
-    path = vault / "outcomes" / "2026-11-08-smotret-vlastelin-kolets.md"
+    path = vault / "outcomes" / "2026-11-08-watched-smotret-vlastelin-kolets.md"
     properties = yaml.safe_load(path.read_text(encoding="utf-8").split("---", 2)[1])
     assert "rating" not in properties
 

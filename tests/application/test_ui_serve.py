@@ -115,6 +115,18 @@ def _add_packet(archive: Path) -> SourcePacket:
     return result.packet
 
 
+def _get_json(base: str, path: str) -> tuple[int, dict[str, object]]:
+    request = urllib.request.Request(base + path)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            parsed: dict[str, object] = json.loads(response.read())
+            return response.status, parsed
+    except urllib.error.HTTPError as error:
+        parsed = json.loads(error.read())
+        assert isinstance(parsed, dict)
+        return error.code, parsed
+
+
 def _post_json(base: str, path: str, payload: object) -> tuple[int, dict[str, object]]:
     body = json.dumps(payload).encode()
     request = urllib.request.Request(
@@ -623,6 +635,63 @@ def test_outcome_endpoint_creates_note_once(
     assert repeat_status == 200
     assert repeat["created"] is False
     assert repeat["path"] == path
+
+
+def test_outcome_check_returns_records_for_source(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, source_id, _ = served_classified
+
+    empty_status, empty = _get_json(url, f"api/outcome-check?source_id={source_id}")
+    assert empty_status == 200
+    assert empty == {"records": []}
+
+    _post_json(
+        url,
+        "api/outcome",
+        {"source_id": source_id, "kind": "watched", "rating": 4},
+    )
+
+    status, payload = _get_json(url, f"api/outcome-check?source_id={source_id}")
+
+    assert status == 200
+    records = payload["records"]
+    assert isinstance(records, list)
+    assert len(records) == 1
+    record = records[0]
+    assert record["kind"] == "watched"
+    assert record["rating"] == 4
+    assert record["title"] == "Needle title"
+
+
+def test_outcome_check_requires_source_id(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, _, _ = served_classified
+
+    status, payload = _get_json(url, "api/outcome-check")
+
+    assert status == 400
+    assert payload == {"error": "source_id is required"}
+
+
+def test_outcome_kinds_do_not_collide_same_day(
+    served_classified: tuple[str, QueryLog, str, Path],
+) -> None:
+    url, _, source_id, _ = served_classified
+
+    first_status, first = _post_json(
+        url, "api/outcome", {"source_id": source_id, "kind": "watched", "rating": 4}
+    )
+    second_status, second = _post_json(
+        url, "api/outcome", {"source_id": source_id, "kind": "abandoned", "rating": 1}
+    )
+
+    assert first_status == 200
+    assert second_status == 200
+    assert first["created"] is True
+    assert second["created"] is True
+    assert first["path"] != second["path"]
 
 
 def test_outcome_endpoint_without_store_is_503(

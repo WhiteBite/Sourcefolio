@@ -31,10 +31,10 @@ def test_outcome_new_and_list(tmp_path: Path, capsys) -> None:
     assert main(arguments) == 0
     first = json.loads(capsys.readouterr().out)
     assert first["created"] is True
-    assert first["path"] == "2026-12-07-watched-heat.md"
+    assert first["path"] == "2026-12-07-watched-watched-heat.md"
     assert first["outcomes_root"] == str((vault / "outcomes").resolve())
 
-    note = vault / "outcomes" / "2026-12-07-watched-heat.md"
+    note = vault / "outcomes" / "2026-12-07-watched-watched-heat.md"
     assert note.is_file()
     content = note.read_text(encoding="utf-8")
     assert "user_outcome" in content
